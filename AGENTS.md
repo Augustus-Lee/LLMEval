@@ -1,6 +1,174 @@
-# 全局记忆（Global Memory）
+# AGENTS.md — LLMEval 跨会话记忆
 
-## 文档输出格式约定
-- 以后所有需要输出到本地的文档，一律使用 Markdown 格式（`.md`）。
-- 默认保存到当前工作目录下合适的位置（如 `docs/` 或项目根目录）。
-- 除非用户另行指定其他格式（如 docx、pdf、xlsx 等）。
+> 本文件是 Codex 在 `/Users/augustus/Desktop/LLMEval` 工作的长期上下文入口。新会话先读这里，再按需读 `docs/` 下的 SOP 与方案。
+> 最后核对：2026-12-02（Asia/Shanghai）。状态会变化，涉及远端机器、模型服务、未提交文件时先重新核实。
+
+## 1. 仓库与用户约定
+
+- 用户主要使用中文；默认用中文沟通。
+- 所有需要保存到本地的文档默认使用 Markdown（`.md`），放在当前工作目录合适位置（如 `docs/` 或项目根目录）；用户指定其他格式时除外。
+- 不记录、回显或提交密码、私钥、API Key、token；配置里只使用环境变量名。
+- 本仓库路径：`/Users/augustus/Desktop/LLMEval`
+- 远程仓库：`https://github.com/Augustus-Lee/LLMEval.git`（`origin`）
+- 当前分支：`main`；单人开发，直接提交并推送到 `origin/main`。
+- 本仓库从 `LLMRouterBench` 拆出，只保留「大模型资源占用竞争评测」相关代码、数据与文档；路由相关内容不属于本仓库，不再作为主线。
+- 提交前先看 `git status`，不擅自删除、覆盖或混入无关未提交内容。
+
+## 2. 项目是什么
+
+本项目评测「CPU / GPU / 带宽 / 内存资源占用竞争」对大模型时延、吞吐与准确率的影响。
+
+- 4 类竞争资源：`cpu`、`gpu`、`bandwidth`、`memory`。
+- 当前主口径：**13 档固定 15 题同题配对 sweep**。
+  - `baseline 0`：无 stressor 对照；
+  - `cpu 20/40/60/80`：整机 CPU used% 闭环；
+  - `gpu 20/40/60/80`：GPU duty%（带宽+算力混合内核）；
+  - `bandwidth 20/40/60/80`：理论 273 GB/s 百分比。
+- 核心脚本：
+  - `tools/resource_stressor.py`
+  - `tools/run_contention_bench.py`
+  - `tools/stress_sweep_15min.sh`（Qwen3.8-27B / Splash）
+  - `tools/stress_sweep_35b_a3b.sh`（Qwen3.6-35B-A3B / Splash）
+  - `tools/stress_sweep_mlx_gemma4.sh`（Gemma-4-26B-A4B / MLX）
+  - `tools/bench_accuracy_concurrency.py`
+  - `tools/monitor_machine.py`
+  - `tools/write_sweep_report.py` / `tools/write_contention_report.py`
+  - `tools/sample_195.py` / `tools/make_stress_shards.py`
+  - `tools/calibrate_gpu.py` / `tools/gpu_metrics_stream.py`
+  - `tools/gpu_stat_sampler.sh` / `tools/plot_gpu_stat_tsv.py`
+
+## 3. 数据集与固定 15 题口径
+
+本地评测固定使用 6 个数据集：
+
+| dataset_id | 数据文件 | 本仓库数据规模 | 判分方式 |
+|---|---|---:|---|
+| `gpqa` | `data/GPQA/gpqa_diamond.json` | 198 | 选项匹配 |
+| `mmlupro` | `data/MMLUPro/test.json` | 1001 | 选项匹配 |
+| `math500` | `data/MATH500/test.json` | 500 | 答案抽取 + 数学判分 |
+| `arcc` | `data/arc_c/arc_test.json` | 1172 | 选项匹配 |
+| `gsm8k` | `data/GSM8K/test.json` | 100 | 数值匹配 |
+| `mmlu` | `data/MMLU/test.json` | 182 | 选项匹配 |
+
+- 固定 15 题清单：`results/stress_shards_fixed15/shard_01.jsonl`，每行 `{"dataset_id": "...", "record_index": N}`。
+- 清单只是索引；`bench_accuracy_concurrency.py --query-source manifest` 会用 `data/` 中对应数据把索引还原成 prompt。
+- `sample_195.py` 生成 195 题抽样清单，`make_stress_shards.py` 切成 13 份分片；正式 sweep 只用固定的 `shard_01` 15 题，保持同题配对。
+
+## 4. 评测机器与模型
+
+端侧评测机器不固定，按任务切换，以用户本次点名或文档指定为准。
+
+| SSH alias | IP | 用户 | 硬件 | 常用工作目录 |
+|---|---|---|---|---|
+| `macmini-m5-jiuwen` | 192.168.3.5 | jiuwen | M5 Pro，20 核 GPU，64GB | `~/AA` |
+| `macmini` | 192.168.3.13 | synco | M5 Pro，20 核 GPU，64GB（18 核 CPU） | `~/AA` |
+| `macmini-m4-admin` | 192.168.3.7 | admin | M4 Pro，14 CPU（10P+4E），20 核 GPU，64GB | `/Users/admin/AA` |
+
+当前模型/服务口径：
+
+| 模型 | 推理服务 | 端口 | 目标模型名 |
+|---|---|---|---|
+| Qwen3.8-27B | Splash | 18080 | `Qwen/Qwen3.8-27B` |
+| Qwen3.6-35B-A3B | Splash | 18081 | `Qwen/Qwen3.6-35B-A3B` |
+| Gemma-4-26B-A4B | `mlx_lm.server` | 18091 | `/Users/jiuwen/models/gemma-4-26b-a4b-it-4bit` |
+
+- 远端 Python：`~/AA/.venv-314/bin/python`。
+- `sudo powermetrics` 属于提权命令，需要用户启动或明确授权；脚本只读取已授权的 powermetrics 文件。
+- 正式评测必须记录模型路径/版本、量化格式、文件大小、引擎版本、上下文/KV cache、并发、预热、采样参数、峰值内存与 swap。
+
+## 5. 常用命令
+
+### 5.1 本地验证
+
+```bash
+python3 -m venv .venv-314
+source .venv-314/bin/activate
+pip install -r requirements.txt
+
+python -m compileall -q tools evaluation generators common tests
+python -m unittest discover -s tests -v
+```
+
+### 5.2 远端前置检查（只读）
+
+```bash
+ssh macmini-m5-jiuwen 'hostname; whoami; pwd; sw_vers'
+ssh macmini-m5-jiuwen 'df -h /; vm_stat; sysctl vm.swapusage'
+ssh macmini-m5-jiuwen 'pgrep -afil "splash|mlx_lm.server|resource_stressor|monitor_machine|bench_accuracy_concurrency|stress_sweep"'
+ssh macmini-m5-jiuwen 'lsof -nP -iTCP -sTCP:LISTEN'
+```
+
+### 5.3 正式 sweep（在远端 `~/AA` 中运行）
+
+```bash
+ssh macmini-m5-jiuwen 'cd ~/AA && ./tools/stress_sweep_15min.sh'
+# 35B 或 Gemma 分别用对应脚本
+```
+
+- sweep 前确认固定清单、校准曲线、模型服务和 powermetrics 就位。
+- sweep 结果写入对应模型产物目录，例如 `~/AA/Qwen3.8-27B/results/stress_sweep_<TS>/`。
+- GPU 辅助采样：`./tools/gpu_stat_sampler.sh -i 1 -d <秒> -o <输出.tsv>`。
+- 本地绘图/报告：`tools/plot_gpu_stat_tsv.py`、`tools/write_sweep_report.py`。
+
+## 6. AI 远程操作 Mac mini 规则（本仓库放宽版）
+
+> 相比 `LLMRouterBench/AGENTS.md` 的严格远程规范，本仓库对 AI 操作 Mac mini 放宽，但底线不变：**不删他人/系统/模型/历史资产，不改系统配置，不泄露凭据。**
+
+### 6.1 操作级别
+
+| 级别 | 操作 | 执行要求 |
+|---|---|---|
+| R0 只读检查 | 主机、系统、进程、端口、磁盘、内存、swap、日志、服务健康、Git 状态、短时采样 | 可直接执行 |
+| R1 新建产物 | 在批准工作区内新建脚本、目录、日志、JSON/CSV/Markdown、临时采样结果 | 可直接执行，不得覆盖已有文件 |
+| R2 常规评测操作 | 启动/停止**本次任务自己启动的**模型服务、stressor、monitor、bench；在项目专用 venv 内安装/更新依赖；生成评测结果与报告 | 可先执行，但必须立即报告并验证；不得扩散到其他主机或他人服务 |
+| P 禁止操作 | 删除系统目录/模型权重/历史结果/他人文件、系统级变更、杀他人服务、泄露凭据、开放公网端口 | 任何情况下不得执行 |
+
+### 6.2 放宽容许的 R2 操作
+
+在确认目标主机正确、工作目录属于本项目/评测工作区、且不与现有任务冲突后，以下操作可不必逐次等待批准：
+
+- 启动/停止本次任务自己启动的 `splash`、`mlx_lm.server`、`resource_stressor`、`monitor_machine`、`bench_accuracy_concurrency`、`stress_sweep` 进程；
+- 在远端项目目录或批准工作区内创建结果目录、写日志、跑 sweep/绘图/报告脚本；
+- 使用远端已有项目专用 venv（如 `~/AA/.venv-314`）安装评测所需 Python 依赖；
+- 用 `cp -n`、`rsync`（不带 `--delete`）同步本项目代码或产物，不覆盖已有文件。
+
+### 6.3 仍需谨慎或先问用户的情况
+
+- 删除、移动、重命名任何目录或已有文件；
+- 修改 `/etc`、`/Library`、`/System`、`/usr`、系统 LaunchDaemon/LaunchAgent、网络/代理、SSH 服务配置；
+- `brew install/uninstall/upgrade`、系统 Python/Homebrew 环境安装、`sudo` 写操作；
+- 下载模型权重、大批量 tokenizer/数据集副本，或预计占用大量磁盘的操作；
+- 端口暴露到局域网/公网、反向隧道、代理；
+- 发现主机/用户/路径与预期不符、端口冲突、内存/swap 接近极限、磁盘不足、其他用户正在跑任务。
+
+### 6.4 远端任务执行流程（简化版）
+
+1. 先 `hostname; whoami; pwd` 确认目标主机和目录。
+2. 只读检查磁盘、内存、swap、相关进程和端口。
+3. R0/R1/R2 可直接执行，但执行后立即验证退出码、生成文件、PID、端口健康与资源变化。
+4. 停止服务只使用本次任务记录的精确 PID，不按名称批量杀进程。
+5. 报告新增文件/目录、进程、端口与下载占用；删除与清理必须明确说明目标路径并优先保留。
+6. 同一问题连续失败两次、出现权限/磁盘/文件系统异常、或发现目标路径越界时，停止并报告，不强行重试。
+
+### 6.5 凭据与连接边界
+
+- 使用已配置的 SSH alias 和公钥认证；不在命令、脚本、聊天或仓库中写密码。
+- 私钥只保留在本机 `~/.ssh/id_ed25519`，不复制到远端或仓库。
+- 不使用 `sshpass`、明文密码、`StrictHostKeyChecking=no`。
+- 不开放公网端口；模型服务默认只绑定 `127.0.0.1`。
+
+## 7. 数据与结果风险
+
+- 固定 15 题清单 `results/stress_shards_fixed15/shard_01.jsonl` 是共享只读输入，不要覆盖。
+- 带宽校准曲线 `results/bandwidth_calibration_clean.json` 是机器级共享资产，远端生成后保持只读。
+- 历史结果（如 `contention_*`）只读引用，不迁移、不清理、不混写进新模型目录。
+- 报告中缺失字段保持 `null`/`-1`，不得补 0 或估算。
+- 图片与 CSV/HTML 报告应成组更新，避免图与数不一致。
+
+## 8. 验证要求
+
+- 先读相关代码与文档，再改代码；不要只按 README 推断行为。
+- 修改后至少跑 `python -m compileall -q tools evaluation generators common tests`。
+- 涉及 sweep/评测口径的修改，至少跑 `python -m unittest discover -s tests -v`，并核对固定 15 题清单、样本数与输出路径。
+- 结果声明必须可复现：记录命令、模型版本、数据规模、随机种子和输出路径。
+- 无法运行验证时说明缺少哪个输入、依赖、凭据或远端服务，不要声称已验证。

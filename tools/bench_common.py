@@ -678,7 +678,14 @@ class OpenAICompatClient:
         if first_content_t is not None and last_chunk_t is not None:
             client_decode_s = max(0.0, last_chunk_t - first_content_t)
         prefill_s = server_prefill_s
+        prefill_s_source = "server" if prefill_s else None
         decode_s = server_decode_s if server_decode_s is not None else client_decode_s
+        # MLX 等无服务端 timing 的引擎：prefill_s ≈ TTFT − 首 token decode（客户端近似口径）
+        if not prefill_s and ttft_s and decode_s and completion_tokens:
+            approx_prefill = float(ttft_s) - float(decode_s) / float(completion_tokens)
+            if approx_prefill > 0:
+                prefill_s = approx_prefill
+                prefill_s_source = "ttft_approx"
         prefill_tokens = None
         if prompt_tokens is not None:
             prefill_tokens = (
@@ -709,6 +716,7 @@ class OpenAICompatClient:
             "response_end_time": response_end_time,
             "ttft_s": ttft_s,
             "prefill_s": prefill_s,
+            "prefill_s_source": prefill_s_source,
             "decode_s": decode_s,
             "prefill_tok_per_s": prefill_tps,
             "decode_tok_per_s": decode_tps,

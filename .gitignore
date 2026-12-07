@@ -40,4 +40,3 @@ results/*/
 # Large / generated reports
 docs/*.png
 docs/*.svg
-docs/*.html

@@ -1,0 +1,1514 @@
+{
+  "root": "/Users/augustus/Desktop/Huawei/Qwen3.6-35B-A3B/stress_sweep_20261203_000231",
+  "generated_for_window": "2026-12-03 00:02:31 ~ 01:17:01 Asia/Shanghai",
+  "baseline_mem": {
+    "gib": 64.8822,
+    "pct": 101.37843749999999
+  },
+  "field_stats_summary": {
+    "total": 195,
+    "omitted": [
+      "server_wall_s",
+      "error",
+      "fail_reason"
+    ],
+    "numerics": [
+      {
+        "label": "prompt_tokens",
+        "data_key": "prompt_tokens",
+        "n": 195,
+        "mean": 191.26666666666668,
+        "median": 166.0,
+        "p95": 479.0,
+        "min": 50.0,
+        "max": 479.0,
+        "total": 37297.0
+      },
+      {
+        "label": "completion_tokens",
+        "data_key": "completion_tokens",
+        "n": 195,
+        "mean": 3334.9333333333334,
+        "median": 1811.0,
+        "p95": 10000.0,
+        "min": 832.0,
+        "max": 10000.0,
+        "total": 650312.0
+      },
+      {
+        "label": "reasoning_tokens",
+        "data_key": "reasoning_tokens",
+        "n": 195,
+        "mean": 3004.6,
+        "median": 1612.0,
+        "p95": 10000.0,
+        "min": 634.0,
+        "max": 10000.0,
+        "total": 585897.0
+      },
+      {
+        "label": "prefill_tokens",
+        "data_key": "prefill_tokens",
+        "n": 195,
+        "mean": 191.26666666666668,
+        "median": 166.0,
+        "p95": 479.0,
+        "min": 50.0,
+        "max": 479.0,
+        "total": 37297.0
+      },
+      {
+        "label": "decode_tokens",
+        "data_key": "decode_tokens",
+        "n": 195,
+        "mean": 3334.9333333333334,
+        "median": 1811.0,
+        "p95": 10000.0,
+        "min": 832.0,
+        "max": 10000.0,
+        "total": 650312.0
+      },
+      {
+        "label": "prefill_tps",
+        "data_key": "prefill_tok_per_s",
+        "n": 195,
+        "mean": 1542.929350254647,
+        "median": 1486.5099224537325,
+        "p95": 2233.1469699890754,
+        "min": 560.2554764972828,
+        "max": 2707.331272219616,
+        "total": 300871.2232996562
+      },
+      {
+        "label": "decode_tps",
+        "data_key": "decode_tok_per_s",
+        "n": 195,
+        "mean": 163.38747899805935,
+        "median": 159.00548739663606,
+        "p95": 227.73546254608988,
+        "min": 85.94367419633808,
+        "max": 252.24352872156123,
+        "total": 31860.558404621574
+      },
+      {
+        "label": "ttft_s",
+        "data_key": "ttft_s",
+        "n": 195,
+        "mean": 0.12080086412576911,
+        "median": 0.11823291704058647,
+        "p95": 0.19778812490403652,
+        "min": 0.054198792204260826,
+        "max": 0.2768782910425216,
+        "total": 23.556168504524976
+      },
+      {
+        "label": "decode_s",
+        "data_key": "decode_s",
+        "n": 195,
+        "mean": 22.231587107692306,
+        "median": 11.905215,
+        "p95": 64.615067,
+        "min": 3.685801,
+        "max": 112.05974499999999,
+        "total": 4335.159486
+      },
+      {
+        "label": "client_e2e_s",
+        "data_key": "e2e_s",
+        "n": 195,
+        "mean": 22.353570213911528,
+        "median": 12.02096304204315,
+        "p95": 64.75397979211994,
+        "min": 3.7409964171238244,
+        "max": 112.2710100421682,
+        "total": 4358.946191712748
+      }
+    ],
+    "correct": {
+      "n1": 182,
+      "n0": 13
+    }
+  },
+  "units": [
+    {
+      "name": "baseline_0",
+      "resource": "baseline",
+      "tier": 0.0,
+      "start": "00:02:31",
+      "end": "00:07:12",
+      "bench_rc": "0",
+      "n_workload": 15,
+      "n_scored": 15,
+      "n_correct": 14,
+      "accuracy": 0.9333,
+      "overall": {
+        "n": 15,
+        "ttft": 0.10246520287667711,
+        "decode_tps": 194.6467325275077,
+        "prefill_tps": 1780.1172477012253,
+        "e2e": 18.168284230493008,
+        "decode_s_mean": 18.064899,
+        "prefill_s_mean": 0.10053886666666667
+      },
+      "stages": {
+        "1": {
+          "ttft": 0.10246520287667711,
+          "decode_tps": 194.6467325275077,
+          "prefill_tps": 1780.1172477012253,
+          "e2e": 18.168284230493008,
+          "n": 15,
+          "decode_s_mean": 18.064899,
+          "prefill_s_mean": 0.10053886666666667
+        },
+        "2": {
+          "ttft": null,
+          "decode_tps": null,
+          "prefill_tps": null,
+          "e2e": null,
+          "n": 0,
+          "decode_s_mean": null,
+          "prefill_s_mean": null
+        },
+        "3": {
+          "ttft": null,
+          "decode_tps": null,
+          "prefill_tps": null,
+          "e2e": null,
+          "n": 0,
+          "decode_s_mean": null,
+          "prefill_s_mean": null
+        },
+        "4": {
+          "ttft": null,
+          "decode_tps": null,
+          "prefill_tps": null,
+          "e2e": null,
+          "n": 0,
+          "decode_s_mean": null,
+          "prefill_s_mean": null
+        }
+      },
+      "output_tokens_per_s": 183.55,
+      "dataset_acc": {
+        "gpqa": {
+          "n": 3,
+          "correct": 3
+        },
+        "mmlupro": {
+          "n": 3,
+          "correct": 2
+        },
+        "math500": {
+          "n": 3,
+          "correct": 3
+        },
+        "arcc": {
+          "n": 2,
+          "correct": 2
+        },
+        "gsm8k": {
+          "n": 2,
+          "correct": 2
+        },
+        "mmlu": {
+          "n": 2,
+          "correct": 2
+        }
+      },
+      "monitor": {
+        "cpu_used_pct": 7.120555555555555,
+        "mem_used_pct": 101.20291542658724,
+        "mem_used_gib": 64.76986587301589,
+        "gpu_usage_pct": 98.80547619047618,
+        "gpu_effective_pct": 98.75349206349206,
+        "gpu_freq_util_pct": 99.33373015873016,
+        "gpu_power_mw": 28138.595238095237,
+        "gpu_freq_mhz": 1609.2063492063492,
+        "wired_gib": 26.24379206349206,
+        "swap_used_mib": 550.8799999999992
+      },
+      "stressor": {
+        "cpu_percent": null,
+        "gpu_duty": null,
+        "bw_measured_gb_s": null,
+        "bw_duty": null,
+        "mem_extra_gib": null,
+        "mem_used_percent": null
+      }
+    },
+    {
+      "name": "cpu_20",
+      "resource": "cpu",
+      "tier": 20.0,
+      "start": "00:07:12",
+      "end": "00:11:54",
+      "bench_rc": "0",
+      "n_workload": 15,
+      "n_scored": 15,
+      "n_correct": 14,
+      "accuracy": 0.9333,
+      "overall": {
+        "n": 15,
+        "ttft": 0.10399993342968325,
+        "decode_tps": 193.52130345911527,
+        "prefill_tps": 1750.2195652713826,
+        "e2e": 18.268810769480964,
+        "decode_s_mean": 18.163862333333334,
+        "prefill_s_mean": 0.10227979999999999
+      },
+      "stages": {
+        "1": {
+          "ttft": 0.10399993342968325,
+          "decode_tps": 193.52130345911527,
+          "prefill_tps": 1750.2195652713826,
+          "e2e": 18.268810769480964,
+          "n": 15,
+          "decode_s_mean": 18.163862333333334,
+          "prefill_s_mean": 0.10227979999999999
+        },
+        "2": {
+          "ttft": null,
+          "decode_tps": null,
+          "prefill_tps": null,
+          "e2e": null,
+          "n": 0,
+          "decode_s_mean": null,
+          "prefill_s_mean": null
+        },
+        "3": {
+          "ttft": null,
+          "decode_tps": null,
+          "prefill_tps": null,
+          "e2e": null,
+          "n": 0,
+          "decode_s_mean": null,
+          "prefill_s_mean": null
+        },
+        "4": {
+          "ttft": null,
+          "decode_tps": null,
+          "prefill_tps": null,
+          "e2e": null,
+          "n": 0,
+          "decode_s_mean": null,
+          "prefill_s_mean": null
+        }
+      },
+      "output_tokens_per_s": 182.54,
+      "dataset_acc": {
+        "gpqa": {
+          "n": 3,
+          "correct": 3
+        },
+        "mmlupro": {
+          "n": 3,
+          "correct": 2
+        },
+        "math500": {
+          "n": 3,
+          "correct": 3
+        },
+        "arcc": {
+          "n": 2,
+          "correct": 2
+        },
+        "gsm8k": {
+          "n": 2,
+          "correct": 2
+        },
+        "mmlu": {
+          "n": 2,
+          "correct": 2
+        }
+      },
+      "monitor": {
+        "cpu_used_pct": 19.41642857142856,
+        "mem_used_pct": 100.7748821924603,
+        "mem_used_gib": 64.4959246031746,
+        "gpu_usage_pct": 99.21238095238095,
+        "gpu_effective_pct": 97.26420634920635,
+        "gpu_freq_util_pct": 97.47952380952387,
+        "gpu_power_mw": 26678.460317460318,
+        "gpu_freq_mhz": 1579.1746031746031,
+        "wired_gib": 27.23987777777778,
+        "swap_used_mib": 550.8799999999992
+      },
+      "stressor": {
+        "cpu_percent": 19.231578947368426,
+        "gpu_duty": null,
+        "bw_measured_gb_s": null,
+        "bw_duty": null,
+        "mem_extra_gib": null,
+        "mem_used_percent": null
+      }
+    },
+    {
+      "name": "cpu_40",
+      "resource": "cpu",
+      "tier": 40.0,
+      "start": "00:11:54",
+      "end": "00:16:44",
+      "bench_rc": "0",
+      "n_workload": 15,
+      "n_scored": 15,
+      "n_correct": 14,
+      "accuracy": 0.9333,
+      "overall": {
+        "n": 15,
+        "ttft": 0.1052695804896454,
+        "decode_tps": 188.9330042247093,
+        "prefill_tps": 1736.2867435040748,
+        "e2e": 18.75007188344995,
+        "decode_s_mean": 18.6436238,
+        "prefill_s_mean": 0.10299739999999999
+      },
+      "stages": {
+        "1": {
+          "ttft": 0.1052695804896454,
+          "decode_tps": 188.9330042247093,
+          "prefill_tps": 1736.2867435040748,
+          "e2e": 18.75007188344995,
+          "n": 15,
+          "decode_s_mean": 18.6436238,
+          "prefill_s_mean": 0.10299739999999999
+        },
+        "2": {
+          "ttft": null,
+          "decode_tps": null,
+          "prefill_tps": null,
+          "e2e": null,
+          "n": 0,
+          "decode_s_mean": null,
+          "prefill_s_mean": null
+        },
+        "3": {
+          "ttft": null,
+          "decode_tps": null,
+          "prefill_tps": null,
+          "e2e": null,
+          "n": 0,
+          "decode_s_mean": null,
+          "prefill_s_mean": null
+        },
+        "4": {
+          "ttft": null,
+          "decode_tps": null,
+          "prefill_tps": null,
+          "e2e": null,
+          "n": 0,
+          "decode_s_mean": null,
+          "prefill_s_mean": null
+        }
+      },
+      "output_tokens_per_s": 177.86,
+      "dataset_acc": {
+        "gpqa": {
+          "n": 3,
+          "correct": 3
+        },
+        "mmlupro": {
+          "n": 3,
+          "correct": 2
+        },
+        "math500": {
+          "n": 3,
+          "correct": 3
+        },
+        "arcc": {
+          "n": 2,
+          "correct": 2
+        },
+        "gsm8k": {
+          "n": 2,
+          "correct": 2
+        },
+        "mmlu": {
+          "n": 2,
+          "correct": 2
+        }
+      },
+      "monitor": {
+        "cpu_used_pct": 41.12133858267714,
+        "mem_used_pct": 99.83645546259841,
+        "mem_used_gib": 63.89533149606298,
+        "gpu_usage_pct": 99.2128346456693,
+        "gpu_effective_pct": 95.49346456692919,
+        "gpu_freq_util_pct": 95.66503937007876,
+        "gpu_power_mw": 24437.535433070865,
+        "gpu_freq_mhz": 1549.7716535433071,
+        "wired_gib": 28.23832283464568,
+        "swap_used_mib": 550.8799999999993
+      },
+      "stressor": {
+        "cpu_percent": 40.59146341463411,
+        "gpu_duty": null,
+        "bw_measured_gb_s": null,
+        "bw_duty": null,
+        "mem_extra_gib": null,
+        "mem_used_percent": null
+      }
+    },
+    {
+      "name": "cpu_60",
+      "resource": "cpu",
+      "tier": 60.0,
+      "start": "00:16:44",
+      "end": "00:21:36",
+      "bench_rc": "0",
+      "n_workload": 15,
+      "n_scored": 15,
+      "n_correct": 14,
+      "accuracy": 0.9333,
+      "overall": {
+        "n": 15,
+        "ttft": 0.10990687229981025,
+        "decode_tps": 187.38205222151421,
+        "prefill_tps": 1676.339019949747,
+        "e2e": 18.890645841819545,
+        "decode_s_mean": 18.779527933333334,
+        "prefill_s_mean": 0.10674366666666664
+      },
+      "stages": {
+        "1": {
+          "ttft": 0.10990687229981025,
+          "decode_tps": 187.38205222151421,
+          "prefill_tps": 1676.339019949747,
+          "e2e": 18.890645841819545,
+          "n": 15,
+          "decode_s_mean": 18.779527933333334,
+          "prefill_s_mean": 0.10674366666666664
+        },
+        "2": {
+          "ttft": null,
+          "decode_tps": null,
+          "prefill_tps": null,
+          "e2e": null,
+          "n": 0,
+          "decode_s_mean": null,
+          "prefill_s_mean": null
+        },
+        "3": {
+          "ttft": null,
+          "decode_tps": null,
+          "prefill_tps": null,
+          "e2e": null,
+          "n": 0,
+          "decode_s_mean": null,
+          "prefill_s_mean": null
+        },
+        "4": {
+          "ttft": null,
+          "decode_tps": null,
+          "prefill_tps": null,
+          "e2e": null,
+          "n": 0,
+          "decode_s_mean": null,
+          "prefill_s_mean": null
+        }
+      },
+      "output_tokens_per_s": 176.54,
+      "dataset_acc": {
+        "gpqa": {
+          "n": 3,
+          "correct": 3
+        },
+        "mmlupro": {
+          "n": 3,
+          "correct": 2
+        },
+        "math500": {
+          "n": 3,
+          "correct": 3
+        },
+        "arcc": {
+          "n": 2,
+          "correct": 2
+        },
+        "gsm8k": {
+          "n": 2,
+          "correct": 2
+        },
+        "mmlu": {
+          "n": 2,
+          "correct": 2
+        }
+      },
+      "monitor": {
+        "cpu_used_pct": 60.395275590551186,
+        "mem_used_pct": 99.026656003937,
+        "mem_used_gib": 63.37705984251969,
+        "gpu_usage_pct": 99.20944881889761,
+        "gpu_effective_pct": 88.91173228346456,
+        "gpu_freq_util_pct": 89.08897637795275,
+        "gpu_power_mw": 20614.75590551181,
+        "gpu_freq_mhz": 1443.244094488189,
+        "wired_gib": 29.228025984251968,
+        "swap_used_mib": 550.8799999999993
+      },
+      "stressor": {
+        "cpu_percent": 59.95878048780487,
+        "gpu_duty": null,
+        "bw_measured_gb_s": null,
+        "bw_duty": null,
+        "mem_extra_gib": null,
+        "mem_used_percent": null
+      }
+    },
+    {
+      "name": "cpu_80",
+      "resource": "cpu",
+      "tier": 80.0,
+      "start": "00:21:36",
+      "end": "00:26:34",
+      "bench_rc": "0",
+      "n_workload": 15,
+      "n_scored": 15,
+      "n_correct": 14,
+      "accuracy": 0.9333,
+      "overall": {
+        "n": 15,
+        "ttft": 0.10964552513323725,
+        "decode_tps": 183.76994529369873,
+        "prefill_tps": 1684.9080730495739,
+        "e2e": 19.258624816701438,
+        "decode_s_mean": 19.145969933333333,
+        "prefill_s_mean": 0.10622600000000001
+      },
+      "stages": {
+        "1": {
+          "ttft": 0.10964552513323725,
+          "decode_tps": 183.76994529369873,
+          "prefill_tps": 1684.9080730495739,
+          "e2e": 19.258624816701438,
+          "n": 15,
+          "decode_s_mean": 19.145969933333333,
+          "prefill_s_mean": 0.10622600000000001
+        },
+        "2": {
+          "ttft": null,
+          "decode_tps": null,
+          "prefill_tps": null,
+          "e2e": null,
+          "n": 0,
+          "decode_s_mean": null,
+          "prefill_s_mean": null
+        },
+        "3": {
+          "ttft": null,
+          "decode_tps": null,
+          "prefill_tps": null,
+          "e2e": null,
+          "n": 0,
+          "decode_s_mean": null,
+          "prefill_s_mean": null
+        },
+        "4": {
+          "ttft": null,
+          "decode_tps": null,
+          "prefill_tps": null,
+          "e2e": null,
+          "n": 0,
+          "decode_s_mean": null,
+          "prefill_s_mean": null
+        }
+      },
+      "output_tokens_per_s": 173.16,
+      "dataset_acc": {
+        "gpqa": {
+          "n": 3,
+          "correct": 3
+        },
+        "mmlupro": {
+          "n": 3,
+          "correct": 2
+        },
+        "math500": {
+          "n": 3,
+          "correct": 3
+        },
+        "arcc": {
+          "n": 2,
+          "correct": 2
+        },
+        "gsm8k": {
+          "n": 2,
+          "correct": 2
+        },
+        "mmlu": {
+          "n": 2,
+          "correct": 2
+        }
+      },
+      "monitor": {
+        "cpu_used_pct": 79.99919354838711,
+        "mem_used_pct": 99.05764742943548,
+        "mem_used_gib": 63.39689435483869,
+        "gpu_usage_pct": 98.43604838709678,
+        "gpu_effective_pct": 89.37653225806454,
+        "gpu_freq_util_pct": 90.35967741935481,
+        "gpu_power_mw": 20905.15322580645,
+        "gpu_freq_mhz": 1463.8225806451612,
+        "wired_gib": 30.220895161290336,
+        "swap_used_mib": 550.8799999999991
+      },
+      "stressor": {
+        "cpu_percent": 79.31483193277309,
+        "gpu_duty": null,
+        "bw_measured_gb_s": null,
+        "bw_duty": null,
+        "mem_extra_gib": null,
+        "mem_used_percent": null
+      }
+    },
+    {
+      "name": "gpu_20",
+      "resource": "gpu",
+      "tier": 20.0,
+      "start": "00:26:34",
+      "end": "00:31:55",
+      "bench_rc": "0",
+      "n_workload": 15,
+      "n_scored": 15,
+      "n_correct": 14,
+      "accuracy": 0.9333,
+      "overall": {
+        "n": 15,
+        "ttft": 0.11562117494953175,
+        "decode_tps": 169.33434973557027,
+        "prefill_tps": 1590.486396953601,
+        "e2e": 20.8968081443881,
+        "decode_s_mean": 20.780249933333334,
+        "prefill_s_mean": 0.11399893333333333
+      },
+      "stages": {
+        "1": {
+          "ttft": 0.11562117494953175,
+          "decode_tps": 169.33434973557027,
+          "prefill_tps": 1590.486396953601,
+          "e2e": 20.8968081443881,
+          "n": 15,
+          "decode_s_mean": 20.780249933333334,
+          "prefill_s_mean": 0.11399893333333333
+        },
+        "2": {
+          "ttft": null,
+          "decode_tps": null,
+          "prefill_tps": null,
+          "e2e": null,
+          "n": 0,
+          "decode_s_mean": null,
+          "prefill_s_mean": null
+        },
+        "3": {
+          "ttft": null,
+          "decode_tps": null,
+          "prefill_tps": null,
+          "e2e": null,
+          "n": 0,
+          "decode_s_mean": null,
+          "prefill_s_mean": null
+        },
+        "4": {
+          "ttft": null,
+          "decode_tps": null,
+          "prefill_tps": null,
+          "e2e": null,
+          "n": 0,
+          "decode_s_mean": null,
+          "prefill_s_mean": null
+        }
+      },
+      "output_tokens_per_s": 159.59,
+      "dataset_acc": {
+        "gpqa": {
+          "n": 3,
+          "correct": 3
+        },
+        "mmlupro": {
+          "n": 3,
+          "correct": 2
+        },
+        "math500": {
+          "n": 3,
+          "correct": 3
+        },
+        "arcc": {
+          "n": 2,
+          "correct": 2
+        },
+        "gsm8k": {
+          "n": 2,
+          "correct": 2
+        },
+        "mmlu": {
+          "n": 2,
+          "correct": 2
+        }
+      },
+      "monitor": {
+        "cpu_used_pct": 7.321379310344826,
+        "mem_used_pct": 99.02386422413791,
+        "mem_used_gib": 63.375273103448315,
+        "gpu_usage_pct": 99.40420689655171,
+        "gpu_effective_pct": 94.86917241379308,
+        "gpu_freq_util_pct": 95.20917241379308,
+        "gpu_power_mw": 25803.193103448277,
+        "gpu_freq_mhz": 1542.3793103448277,
+        "wired_gib": 31.32915103448277,
+        "swap_used_mib": 550.88
+      },
+      "stressor": {
+        "cpu_percent": null,
+        "gpu_duty": 0.19999999999999585,
+        "bw_measured_gb_s": null,
+        "bw_duty": null,
+        "mem_extra_gib": null,
+        "mem_used_percent": null
+      }
+    },
+    {
+      "name": "gpu_40",
+      "resource": "gpu",
+      "tier": 40.0,
+      "start": "00:31:55",
+      "end": "00:38:02",
+      "bench_rc": "0",
+      "n_workload": 15,
+      "n_scored": 15,
+      "n_correct": 14,
+      "accuracy": 0.9333,
+      "overall": {
+        "n": 15,
+        "ttft": 0.13123687230981887,
+        "decode_tps": 148.01320535612956,
+        "prefill_tps": 1390.4512399016596,
+        "e2e": 23.878887430454295,
+        "decode_s_mean": 23.74672293333333,
+        "prefill_s_mean": 0.12950113333333332
+      },
+      "stages": {
+        "1": {
+          "ttft": 0.13123687230981887,
+          "decode_tps": 148.01320535612956,
+          "prefill_tps": 1390.4512399016596,
+          "e2e": 23.878887430454295,
+          "n": 15,
+          "decode_s_mean": 23.74672293333333,
+          "prefill_s_mean": 0.12950113333333332
+        },
+        "2": {
+          "ttft": null,
+          "decode_tps": null,
+          "prefill_tps": null,
+          "e2e": null,
+          "n": 0,
+          "decode_s_mean": null,
+          "prefill_s_mean": null
+        },
+        "3": {
+          "ttft": null,
+          "decode_tps": null,
+          "prefill_tps": null,
+          "e2e": null,
+          "n": 0,
+          "decode_s_mean": null,
+          "prefill_s_mean": null
+        },
+        "4": {
+          "ttft": null,
+          "decode_tps": null,
+          "prefill_tps": null,
+          "e2e": null,
+          "n": 0,
+          "decode_s_mean": null,
+          "prefill_s_mean": null
+        }
+      },
+      "output_tokens_per_s": 139.66,
+      "dataset_acc": {
+        "gpqa": {
+          "n": 3,
+          "correct": 3
+        },
+        "mmlupro": {
+          "n": 3,
+          "correct": 2
+        },
+        "math500": {
+          "n": 3,
+          "correct": 3
+        },
+        "arcc": {
+          "n": 2,
+          "correct": 2
+        },
+        "gsm8k": {
+          "n": 2,
+          "correct": 2
+        },
+        "mmlu": {
+          "n": 2,
+          "correct": 2
+        }
+      },
+      "monitor": {
+        "cpu_used_pct": 7.783795180722888,
+        "mem_used_pct": 99.07749152861446,
+        "mem_used_gib": 63.40959457831328,
+        "gpu_usage_pct": 99.51289156626505,
+        "gpu_effective_pct": 92.8456024096385,
+        "gpu_freq_util_pct": 93.07807228915652,
+        "gpu_power_mw": 25756.89156626506,
+        "gpu_freq_mhz": 1507.8734939759036,
+        "wired_gib": 32.32627710843375,
+        "swap_used_mib": 550.8800000000006
+      },
+      "stressor": {
+        "cpu_percent": null,
+        "gpu_duty": 0.39999999999998403,
+        "bw_measured_gb_s": null,
+        "bw_duty": null,
+        "mem_extra_gib": null,
+        "mem_used_percent": null
+      }
+    },
+    {
+      "name": "gpu_60",
+      "resource": "gpu",
+      "tier": 60.0,
+      "start": "00:38:02",
+      "end": "00:45:01",
+      "bench_rc": "0",
+      "n_workload": 15,
+      "n_scored": 15,
+      "n_correct": 14,
+      "accuracy": 0.9333,
+      "overall": {
+        "n": 15,
+        "ttft": 0.14358082211886844,
+        "decode_tps": 129.07346480334536,
+        "prefill_tps": 1262.6457294696158,
+        "e2e": 27.382754241473354,
+        "decode_s_mean": 27.238222266666675,
+        "prefill_s_mean": 0.14181106666666665
+      },
+      "stages": {
+        "1": {
+          "ttft": 0.14358082211886844,
+          "decode_tps": 129.07346480334536,
+          "prefill_tps": 1262.6457294696158,
+          "e2e": 27.382754241473354,
+          "n": 15,
+          "decode_s_mean": 27.238222266666675,
+          "prefill_s_mean": 0.14181106666666665
+        },
+        "2": {
+          "ttft": null,
+          "decode_tps": null,
+          "prefill_tps": null,
+          "e2e": null,
+          "n": 0,
+          "decode_s_mean": null,
+          "prefill_s_mean": null
+        },
+        "3": {
+          "ttft": null,
+          "decode_tps": null,
+          "prefill_tps": null,
+          "e2e": null,
+          "n": 0,
+          "decode_s_mean": null,
+          "prefill_s_mean": null
+        },
+        "4": {
+          "ttft": null,
+          "decode_tps": null,
+          "prefill_tps": null,
+          "e2e": null,
+          "n": 0,
+          "decode_s_mean": null,
+          "prefill_s_mean": null
+        }
+      },
+      "output_tokens_per_s": 121.79,
+      "dataset_acc": {
+        "gpqa": {
+          "n": 3,
+          "correct": 3
+        },
+        "mmlupro": {
+          "n": 3,
+          "correct": 2
+        },
+        "math500": {
+          "n": 3,
+          "correct": 3
+        },
+        "arcc": {
+          "n": 2,
+          "correct": 2
+        },
+        "gsm8k": {
+          "n": 2,
+          "correct": 2
+        },
+        "mmlu": {
+          "n": 2,
+          "correct": 2
+        }
+      },
+      "monitor": {
+        "cpu_used_pct": 7.810578947368419,
+        "mem_used_pct": 99.03245970394738,
+        "mem_used_gib": 63.38077421052629,
+        "gpu_usage_pct": 99.66326315789473,
+        "gpu_effective_pct": 90.28031578947363,
+        "gpu_freq_util_pct": 90.51652631578955,
+        "gpu_power_mw": 24712.084210526315,
+        "gpu_freq_mhz": 1466.3631578947368,
+        "wired_gib": 33.311847894736836,
+        "swap_used_mib": 550.880000000001
+      },
+      "stressor": {
+        "cpu_percent": null,
+        "gpu_duty": 0.599999999999954,
+        "bw_measured_gb_s": null,
+        "bw_duty": null,
+        "mem_extra_gib": null,
+        "mem_used_percent": null
+      }
+    },
+    {
+      "name": "gpu_80",
+      "resource": "gpu",
+      "tier": 80.0,
+      "start": "00:45:01",
+      "end": "00:53:20",
+      "bench_rc": "0",
+      "n_workload": 15,
+      "n_scored": 15,
+      "n_correct": 14,
+      "accuracy": 0.9333,
+      "overall": {
+        "n": 15,
+        "ttft": 0.16512868056694666,
+        "decode_tps": 108.12286313777983,
+        "prefill_tps": 1092.9842434776454,
+        "e2e": 32.66977656944655,
+        "decode_s_mean": 32.503699733333335,
+        "prefill_s_mean": 0.16339786666666667
+      },
+      "stages": {
+        "1": {
+          "ttft": 0.16512868056694666,
+          "decode_tps": 108.12286313777983,
+          "prefill_tps": 1092.9842434776454,
+          "e2e": 32.66977656944655,
+          "n": 15,
+          "decode_s_mean": 32.503699733333335,
+          "prefill_s_mean": 0.16339786666666667
+        },
+        "2": {
+          "ttft": null,
+          "decode_tps": null,
+          "prefill_tps": null,
+          "e2e": null,
+          "n": 0,
+          "decode_s_mean": null,
+          "prefill_s_mean": null
+        },
+        "3": {
+          "ttft": null,
+          "decode_tps": null,
+          "prefill_tps": null,
+          "e2e": null,
+          "n": 0,
+          "decode_s_mean": null,
+          "prefill_s_mean": null
+        },
+        "4": {
+          "ttft": null,
+          "decode_tps": null,
+          "prefill_tps": null,
+          "e2e": null,
+          "n": 0,
+          "decode_s_mean": null,
+          "prefill_s_mean": null
+        }
+      },
+      "output_tokens_per_s": 102.08,
+      "dataset_acc": {
+        "gpqa": {
+          "n": 3,
+          "correct": 3
+        },
+        "mmlupro": {
+          "n": 3,
+          "correct": 2
+        },
+        "math500": {
+          "n": 3,
+          "correct": 3
+        },
+        "arcc": {
+          "n": 2,
+          "correct": 2
+        },
+        "gsm8k": {
+          "n": 2,
+          "correct": 2
+        },
+        "mmlu": {
+          "n": 2,
+          "correct": 2
+        }
+      },
+      "monitor": {
+        "cpu_used_pct": 8.165066079295155,
+        "mem_used_pct": 99.06846916299556,
+        "mem_used_gib": 63.40382026431718,
+        "gpu_usage_pct": 99.75286343612333,
+        "gpu_effective_pct": 87.24013215859024,
+        "gpu_freq_util_pct": 87.42700440528631,
+        "gpu_power_mw": 23872.83259911894,
+        "gpu_freq_mhz": 1416.3215859030836,
+        "wired_gib": 34.29614140969164,
+        "swap_used_mib": 550.8800000000016
+      },
+      "stressor": {
+        "cpu_percent": null,
+        "gpu_duty": 0.8000000000000953,
+        "bw_measured_gb_s": null,
+        "bw_duty": null,
+        "mem_extra_gib": null,
+        "mem_used_percent": null
+      }
+    },
+    {
+      "name": "bandwidth_20",
+      "resource": "bandwidth",
+      "tier": 20.0,
+      "start": "00:53:20",
+      "end": "00:58:23",
+      "bench_rc": "0",
+      "n_workload": 15,
+      "n_scored": 15,
+      "n_correct": 14,
+      "accuracy": 0.9333,
+      "overall": {
+        "n": 15,
+        "ttft": 0.10518282499785224,
+        "decode_tps": 179.84156309928906,
+        "prefill_tps": 1733.7506362204936,
+        "e2e": 19.65036136674074,
+        "decode_s_mean": 19.54411453333333,
+        "prefill_s_mean": 0.10333726666666668
+      },
+      "stages": {
+        "1": {
+          "ttft": 0.10518282499785224,
+          "decode_tps": 179.84156309928906,
+          "prefill_tps": 1733.7506362204936,
+          "e2e": 19.65036136674074,
+          "n": 15,
+          "decode_s_mean": 19.54411453333333,
+          "prefill_s_mean": 0.10333726666666668
+        },
+        "2": {
+          "ttft": null,
+          "decode_tps": null,
+          "prefill_tps": null,
+          "e2e": null,
+          "n": 0,
+          "decode_s_mean": null,
+          "prefill_s_mean": null
+        },
+        "3": {
+          "ttft": null,
+          "decode_tps": null,
+          "prefill_tps": null,
+          "e2e": null,
+          "n": 0,
+          "decode_s_mean": null,
+          "prefill_s_mean": null
+        },
+        "4": {
+          "ttft": null,
+          "decode_tps": null,
+          "prefill_tps": null,
+          "e2e": null,
+          "n": 0,
+          "decode_s_mean": null,
+          "prefill_s_mean": null
+        }
+      },
+      "output_tokens_per_s": 169.71,
+      "dataset_acc": {
+        "gpqa": {
+          "n": 3,
+          "correct": 3
+        },
+        "mmlupro": {
+          "n": 3,
+          "correct": 2
+        },
+        "math500": {
+          "n": 3,
+          "correct": 3
+        },
+        "arcc": {
+          "n": 2,
+          "correct": 2
+        },
+        "gsm8k": {
+          "n": 2,
+          "correct": 2
+        },
+        "mmlu": {
+          "n": 2,
+          "correct": 2
+        }
+      },
+      "monitor": {
+        "cpu_used_pct": 10.063823529411765,
+        "mem_used_pct": 99.05751034007352,
+        "mem_used_gib": 63.39680661764702,
+        "gpu_usage_pct": 99.27411764705883,
+        "gpu_effective_pct": 99.19757352941176,
+        "gpu_freq_util_pct": 99.35139705882354,
+        "gpu_power_mw": 26652.845588235294,
+        "gpu_freq_mhz": 1609.4926470588234,
+        "wired_gib": 35.14629338235297,
+        "swap_used_mib": 550.8799999999997
+      },
+      "stressor": {
+        "cpu_percent": null,
+        "gpu_duty": null,
+        "bw_measured_gb_s": 28.638954063603908,
+        "bw_duty": 0.5170000000000134,
+        "mem_extra_gib": null,
+        "mem_used_percent": null
+      }
+    },
+    {
+      "name": "bandwidth_40",
+      "resource": "bandwidth",
+      "tier": 40.0,
+      "start": "00:58:23",
+      "end": "01:03:53",
+      "bench_rc": "0",
+      "n_workload": 15,
+      "n_scored": 15,
+      "n_correct": 14,
+      "accuracy": 0.9333,
+      "overall": {
+        "n": 15,
+        "ttft": 0.11537777776829898,
+        "decode_tps": 164.713224049814,
+        "prefill_tps": 1581.1008354316646,
+        "e2e": 21.437092383376633,
+        "decode_s_mean": 21.3206728,
+        "prefill_s_mean": 0.11334960000000001
+      },
+      "stages": {
+        "1": {
+          "ttft": 0.11537777776829898,
+          "decode_tps": 164.713224049814,
+          "prefill_tps": 1581.1008354316646,
+          "e2e": 21.437092383376633,
+          "n": 15,
+          "decode_s_mean": 21.3206728,
+          "prefill_s_mean": 0.11334960000000001
+        },
+        "2": {
+          "ttft": null,
+          "decode_tps": null,
+          "prefill_tps": null,
+          "e2e": null,
+          "n": 0,
+          "decode_s_mean": null,
+          "prefill_s_mean": null
+        },
+        "3": {
+          "ttft": null,
+          "decode_tps": null,
+          "prefill_tps": null,
+          "e2e": null,
+          "n": 0,
+          "decode_s_mean": null,
+          "prefill_s_mean": null
+        },
+        "4": {
+          "ttft": null,
+          "decode_tps": null,
+          "prefill_tps": null,
+          "e2e": null,
+          "n": 0,
+          "decode_s_mean": null,
+          "prefill_s_mean": null
+        }
+      },
+      "output_tokens_per_s": 155.57,
+      "dataset_acc": {
+        "gpqa": {
+          "n": 3,
+          "correct": 3
+        },
+        "mmlupro": {
+          "n": 3,
+          "correct": 2
+        },
+        "math500": {
+          "n": 3,
+          "correct": 3
+        },
+        "arcc": {
+          "n": 2,
+          "correct": 2
+        },
+        "gsm8k": {
+          "n": 2,
+          "correct": 2
+        },
+        "mmlu": {
+          "n": 2,
+          "correct": 2
+        }
+      },
+      "monitor": {
+        "cpu_used_pct": 15.598310810810819,
+        "mem_used_pct": 99.02949429898649,
+        "mem_used_gib": 63.378876351351344,
+        "gpu_usage_pct": 99.3343918918919,
+        "gpu_effective_pct": 99.00020270270271,
+        "gpu_freq_util_pct": 99.10783783783779,
+        "gpu_power_mw": 25059.18918918919,
+        "gpu_freq_mhz": 1605.527027027027,
+        "wired_gib": 36.14920743243243,
+        "swap_used_mib": 550.88
+      },
+      "stressor": {
+        "cpu_percent": null,
+        "gpu_duty": null,
+        "bw_measured_gb_s": 57.01151614668842,
+        "bw_duty": 0.625,
+        "mem_extra_gib": null,
+        "mem_used_percent": null
+      }
+    },
+    {
+      "name": "bandwidth_60",
+      "resource": "bandwidth",
+      "tier": 60.0,
+      "start": "01:03:53",
+      "end": "01:09:54",
+      "bench_rc": "0",
+      "n_workload": 15,
+      "n_scored": 15,
+      "n_correct": 14,
+      "accuracy": 0.9333,
+      "overall": {
+        "n": 15,
+        "ttft": 0.1223278916751345,
+        "decode_tps": 150.1588657278154,
+        "prefill_tps": 1487.5552366469294,
+        "e2e": 23.49836880566242,
+        "decode_s_mean": 23.374984200000004,
+        "prefill_s_mean": 0.1201538
+      },
+      "stages": {
+        "1": {
+          "ttft": 0.1223278916751345,
+          "decode_tps": 150.1588657278154,
+          "prefill_tps": 1487.5552366469294,
+          "e2e": 23.49836880566242,
+          "n": 15,
+          "decode_s_mean": 23.374984200000004,
+          "prefill_s_mean": 0.1201538
+        },
+        "2": {
+          "ttft": null,
+          "decode_tps": null,
+          "prefill_tps": null,
+          "e2e": null,
+          "n": 0,
+          "decode_s_mean": null,
+          "prefill_s_mean": null
+        },
+        "3": {
+          "ttft": null,
+          "decode_tps": null,
+          "prefill_tps": null,
+          "e2e": null,
+          "n": 0,
+          "decode_s_mean": null,
+          "prefill_s_mean": null
+        },
+        "4": {
+          "ttft": null,
+          "decode_tps": null,
+          "prefill_tps": null,
+          "e2e": null,
+          "n": 0,
+          "decode_s_mean": null,
+          "prefill_s_mean": null
+        }
+      },
+      "output_tokens_per_s": 141.92,
+      "dataset_acc": {
+        "gpqa": {
+          "n": 3,
+          "correct": 3
+        },
+        "mmlupro": {
+          "n": 3,
+          "correct": 2
+        },
+        "math500": {
+          "n": 3,
+          "correct": 3
+        },
+        "arcc": {
+          "n": 2,
+          "correct": 2
+        },
+        "gsm8k": {
+          "n": 2,
+          "correct": 2
+        },
+        "mmlu": {
+          "n": 2,
+          "correct": 2
+        }
+      },
+      "monitor": {
+        "cpu_used_pct": 17.979074074074067,
+        "mem_used_pct": 98.97111111111107,
+        "mem_used_gib": 63.34151111111114,
+        "gpu_usage_pct": 99.3891975308642,
+        "gpu_effective_pct": 98.66475308641975,
+        "gpu_freq_util_pct": 98.79635802469133,
+        "gpu_power_mw": 23437.79012345679,
+        "gpu_freq_mhz": 1600.5,
+        "wired_gib": 37.1560796296296,
+        "swap_used_mib": 550.8800000000005
+      },
+      "stressor": {
+        "cpu_percent": null,
+        "gpu_duty": null,
+        "bw_measured_gb_s": 85.33556742323015,
+        "bw_duty": 0.936999999999939,
+        "mem_extra_gib": null,
+        "mem_used_percent": null
+      }
+    },
+    {
+      "name": "bandwidth_80",
+      "resource": "bandwidth",
+      "tier": 80.0,
+      "start": "01:09:54",
+      "end": "01:17:01",
+      "bench_rc": "0",
+      "n_workload": 15,
+      "n_scored": 15,
+      "n_correct": 14,
+      "accuracy": 0.9333,
+      "overall": {
+        "n": 15,
+        "ttft": 0.1406680750194937,
+        "decode_tps": 126.52665333848316,
+        "prefill_tps": 1291.2365857328018,
+        "e2e": 27.845926297362894,
+        "decode_s_mean": 27.704083000000004,
+        "prefill_s_mean": 0.138462
+      },
+      "stages": {
+        "1": {
+          "ttft": 0.1406680750194937,
+          "decode_tps": 126.52665333848316,
+          "prefill_tps": 1291.2365857328018,
+          "e2e": 27.845926297362894,
+          "n": 15,
+          "decode_s_mean": 27.704083000000004,
+          "prefill_s_mean": 0.138462
+        },
+        "2": {
+          "ttft": null,
+          "decode_tps": null,
+          "prefill_tps": null,
+          "e2e": null,
+          "n": 0,
+          "decode_s_mean": null,
+          "prefill_s_mean": null
+        },
+        "3": {
+          "ttft": null,
+          "decode_tps": null,
+          "prefill_tps": null,
+          "e2e": null,
+          "n": 0,
+          "decode_s_mean": null,
+          "prefill_s_mean": null
+        },
+        "4": {
+          "ttft": null,
+          "decode_tps": null,
+          "prefill_tps": null,
+          "e2e": null,
+          "n": 0,
+          "decode_s_mean": null,
+          "prefill_s_mean": null
+        }
+      },
+      "output_tokens_per_s": 119.76,
+      "dataset_acc": {
+        "gpqa": {
+          "n": 3,
+          "correct": 3
+        },
+        "mmlupro": {
+          "n": 3,
+          "correct": 2
+        },
+        "math500": {
+          "n": 3,
+          "correct": 3
+        },
+        "arcc": {
+          "n": 2,
+          "correct": 2
+        },
+        "gsm8k": {
+          "n": 2,
+          "correct": 2
+        },
+        "mmlu": {
+          "n": 2,
+          "correct": 2
+        }
+      },
+      "monitor": {
+        "cpu_used_pct": 26.79594736842105,
+        "mem_used_pct": 99.0076003289473,
+        "mem_used_gib": 63.36486421052635,
+        "gpu_usage_pct": 99.47636842105264,
+        "gpu_effective_pct": 86.05336842105261,
+        "gpu_freq_util_pct": 86.1621052631579,
+        "gpu_power_mw": 16827.68947368421,
+        "gpu_freq_mhz": 1395.8263157894737,
+        "wired_gib": 38.16323315789477,
+        "swap_used_mib": 550.880000000001
+      },
+      "stressor": {
+        "cpu_percent": null,
+        "gpu_duty": null,
+        "bw_measured_gb_s": 122.02054409005595,
+        "bw_duty": 0.8649999999999495,
+        "mem_extra_gib": null,
+        "mem_used_percent": null
+      }
+    }
+  ],
+  "model": "Qwen3.6-35B-A3B",
+  "sweep_id": "stress_sweep_20261203_000231"
+}

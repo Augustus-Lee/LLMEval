@@ -18,7 +18,7 @@ set -u
 REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$REPO_DIR"
 
-MODEL_DIR="/Users/jiuwen/models/gemma-4-26b-a4b-it-4bit"
+MODEL_DIR="/Users/synco/Models/gemma-4-26b-a4b-it-4bit"
 TARGET_MODEL="Gemma-4-26B-A4B"
 API_MODEL="$MODEL_DIR"
 HOST="127.0.0.1"

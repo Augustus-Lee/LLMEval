@@ -1,0 +1,10 @@
+{"prompt_id": "t2i_fixed_01", "task": "t2i", "benchmark": "GenEval", "category": "数量+颜色", "prompt": "A photo of three red apples on a wooden table.", "seed": 42}
+{"prompt_id": "t2i_fixed_02", "task": "t2i", "benchmark": "GenEval", "category": "颜色+位置", "prompt": "A green apple on the left side of a blue bowl.", "seed": 43}
+{"prompt_id": "t2i_fixed_03", "task": "t2i", "benchmark": "GenEval", "category": "数量+位置", "prompt": "Two cats to the right of a dog.", "seed": 44}
+{"prompt_id": "t2i_fixed_04", "task": "t2i", "benchmark": "DPG-Bench", "category": "多属性+对象关系", "prompt": "A small white rabbit wearing a red bowtie, sitting next to a large brown dog, in a sunny garden, with a wooden fence in the background.", "seed": 45}
+{"prompt_id": "t2i_fixed_05", "task": "t2i", "benchmark": "DPG-Bench", "category": "多对象+空间", "prompt": "A black car parked in front of a red brick house, with a green tree on the left and blue sky above.", "seed": 46}
+{"prompt_id": "t2i_fixed_06", "task": "t2i", "benchmark": "DPG-Bench", "category": "人物+属性+数量", "prompt": "A chef in a white hat and blue apron holding a yellow plate with three green apples, standing in a modern kitchen.", "seed": 47}
+{"prompt_id": "t2i_fixed_07", "task": "t2i", "benchmark": "CVTG-2K", "category": "英文文字渲染", "prompt": "A storefront sign with the text \"OPEN 24 HOURS\" in bold white letters.", "seed": 48}
+{"prompt_id": "t2i_fixed_08", "task": "t2i", "benchmark": "CVTG-2K", "category": "英文文字渲染", "prompt": "A poster with the text \"SALE 50% OFF\" in large red letters.", "seed": 49}
+{"prompt_id": "t2i_fixed_09", "task": "t2i", "benchmark": "ChineseWord", "category": "中文汉字渲染", "prompt": "一张写着「兰州拉面」四个大字的红色招牌。", "seed": 50}
+{"prompt_id": "t2i_fixed_10", "task": "t2i", "benchmark": "ChineseWord", "category": "中文汉字渲染", "prompt": "一张海报，上面用书法体写着「新年快乐」四个字。", "seed": 51}

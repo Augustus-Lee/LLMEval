@@ -34,6 +34,10 @@ env/
 results/*/
 !results/stress_shards_fixed15/
 !results/stress_shards_fixed15/shard_01.jsonl
+!results/t2i_fixed10/
+!results/t2i_fixed10/manifest.jsonl
+!results/t2v_fixed1/
+!results/t2v_fixed1/manifest.jsonl
 *.log
 *.pid
 

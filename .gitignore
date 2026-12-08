@@ -40,3 +40,6 @@ results/*/
 # Large / generated reports
 docs/*.png
 docs/*.svg
+
+# Downloaded benchmark datasets (raw data, nested repos, large binaries)
+datasets/

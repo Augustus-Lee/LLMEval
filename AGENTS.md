@@ -1,6 +1,6 @@
 # AGENTS.md — LLMEval 跨会话记忆
 
-> 本文件是 Codex 在 `/Users/augustus/Desktop/LLMEval` 工作的长期上下文入口。新会话先读这里，再按需读 `docs/` 下的 SOP 与方案。
+> 本文件是 LLMEval 在 `/Users/augustus/Desktop/LLMEval` 工作的长期上下文入口。新会话先读这里，再按需读 `docs/` 下的 SOP 与方案。
 > 最后核对：2026-12-02（Asia/Shanghai）。状态会变化，涉及远端机器、模型服务、未提交文件时先重新核实。
 
 ## 1. 仓库与用户约定
@@ -11,7 +11,6 @@
 - 本仓库路径：`/Users/augustus/Desktop/LLMEval`
 - 远程仓库：`https://github.com/Augustus-Lee/LLMEval.git`（`origin`）
 - 当前分支：`main`；单人开发，直接提交并推送到 `origin/main`。
-- 本仓库从 `LLMRouterBench` 拆出，只保留「大模型资源占用竞争评测」相关代码、数据与文档；路由相关内容不属于本仓库，不再作为主线。
 - 提交前先看 `git status`，不擅自删除、覆盖或混入无关未提交内容。
 
 ## 2. 项目是什么

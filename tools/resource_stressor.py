@@ -12,7 +12,10 @@
 - ``cpu``       : ``multiprocessing`` 忙等进程，闭环 PID 调进程数，逼近整机 used%
 - ``memory``    : ``bytearray`` 分配匿名内存 + keeper 线程触页，整机总占用口径
 - ``gpu``       : MLX 双内核并发（访存 2048 matmul 抢带宽 + 算力 256 连乘抬频率）+ duty cycle 门控
-- ``bandwidth`` : numpy 大数组流式拷贝（释放 GIL），开环按理论带宽反推 worker 数
+- ``bandwidth`` : 统一内存带宽压测，三模式（``--bandwidth-mode``）：
+    - ``mixed``（默认）：CPU+GPU 同 gate 并发、各自计数，观察统一内存带宽竞争
+    - ``cpu``：numpy 大数组流式拷贝（释放 GIL），开环按理论带宽反推 worker 数
+    - ``gpu``：MLX elementwise-add 流式读写（纯访存，非 matmul），duty=target/100 开环
 
 口径说明（与 docs/端侧精品模型_资源占用竞争评测_设计方案.md 一致）
 ---------------------------------------------------------------------
@@ -30,6 +33,7 @@
     python tools/resource_stressor.py --kind memory --target 60 --baseline-mem-gib 22 --status-file /tmp/stress.jsonl
     python tools/resource_stressor.py --kind gpu --target 40 --gpu-duty 0.4 --status-file /tmp/stress.jsonl
     python tools/resource_stressor.py --kind bandwidth --target 30 --theoretical-bandwidth-gb-s 273 --status-file /tmp/stress.jsonl
+    python tools/resource_stressor.py --kind bandwidth --target 40 --bandwidth-mode mixed --status-file /tmp/stress.jsonl
     python tools/resource_stressor.py --kind cpu --target 50 --dry-run
 
 状态文件：每 ``status_interval`` 秒追加一行 JSON：
@@ -573,12 +577,36 @@ def _stream_worker(stop_evt: threading.Event, gate: Optional[threading.Event],
         local_counter[0] += per_iter
 
 
+def _gpu_stream_worker(stop_evt: threading.Event, gate: Optional[threading.Event],
+                       local_counter: List[int], buf_bytes: int) -> None:
+    """单 GPU worker：预分配大缓冲上反复 ``a + b`` 流式读写，累计搬移字节数。
+
+    与 CPU worker 不同，这里用 MLX elementwise add（读 a + 读 b + 写 out，共 3×n×4 字节），
+    是纯访存负载（不是 matmul 算力负载），正对"统一内存带宽"这一被测对象。
+    ``gate`` 非空时按 duty-cycle 门控，用于把 GPU 带宽压到低档位。
+    """
+    import mlx.core as mx  # noqa: WPS433
+    n = max(2, buf_bytes // 4)  # float32
+    a = mx.random.normal(shape=(n,))
+    b = mx.random.normal(shape=(n,))
+    per_iter = 3 * n * 4  # 读 a + 读 b + 写 out
+    while not stop_evt.is_set():
+        if gate is not None:
+            gate.wait()
+            if stop_evt.is_set():
+                break
+        out = a + b
+        mx.eval(out)
+        local_counter[0] += per_iter
+
+
 class BandwidthStressor:
     def __init__(self, target: float, theoretical_gb_s: Optional[float],
                  worker_gb_s: float, workers: Optional[int],
                  status: StatusReporter, buffer_gib: float,
                  calibration_file: Optional[str] = None,
-                 calibrate_out: Optional[str] = None) -> None:
+                 calibrate_out: Optional[str] = None,
+                 mode: str = "mixed") -> None:
         self.target = target
         self.theoretical = theoretical_gb_s
         self.worker_gb_s = worker_gb_s
@@ -587,10 +615,14 @@ class BandwidthStressor:
         self.buf_bytes = max(8 * 1024 * 1024, int(buffer_gib * (1024 ** 3)))
         self.calibration_file = calibration_file
         self.calibrate_out = calibrate_out
+        self.mode = mode  # cpu | gpu | mixed
         self._stop = threading.Event()
         self._threads: List[threading.Thread] = []
         self._counters: List[List[int]] = []
+        self._gpu_threads: List[threading.Thread] = []
+        self._gpu_counters: List[List[int]] = []
         self.np = None
+        self.mx = None
 
     def _import_numpy(self) -> None:
         try:
@@ -598,6 +630,13 @@ class BandwidthStressor:
             self.np = numpy
         except ImportError:
             self.np = None
+
+    def _import_mlx(self) -> None:
+        try:
+            import mlx.core  # noqa: WPS433
+            self.mx = mlx.core
+        except ImportError:
+            self.mx = None
 
     def _load_curve(self) -> List[Dict[str, float]]:
         if not self.calibration_file or not os.path.exists(self.calibration_file):
@@ -656,6 +695,16 @@ class BandwidthStressor:
         for t in self._threads:
             t.start()
 
+    def _start_gpu(self, wc: int, gate: Optional[threading.Event] = None) -> None:
+        self._gpu_counters = [[0] for _ in range(wc)]
+        self._gpu_threads = [
+            threading.Thread(target=_gpu_stream_worker,
+                             args=(self._stop, gate, c, self.buf_bytes), daemon=True)
+            for c in self._gpu_counters
+        ]
+        for t in self._gpu_threads:
+            t.start()
+
     def _measure_gbs(self, workers: int, seconds: float) -> float:
         """起 workers 个线程跑 seconds 秒，返回实测 GB/s。"""
         self._start(workers)
@@ -698,18 +747,27 @@ class BandwidthStressor:
         target_gb_s = (round(self.theoretical * self.target / 100.0, 1)
                        if self.theoretical else None)
         mode = "duty_cycle_open_loop" if duty < 1.0 else "self_measured_open_loop"
-        print(f"[bandwidth] target={self.target}% theoretical={self.theoretical}GB/s "
+        print(f"[bandwidth:{self.mode}] target={self.target}% theoretical={self.theoretical}GB/s "
               f"target_gb_s={target_gb_s} workers={wc} duty={duty:.3f} ({mode})")
 
     def run(self, duration: float) -> None:
+        if self.mode == "gpu":
+            self._run_gpu(duration)
+        elif self.mode == "mixed":
+            self._run_mixed(duration)
+        else:
+            self._run_cpu(duration)
+
+    def _run_cpu(self, duration: float) -> None:
+        """cpu 模式：numpy 流式拷贝，按目标反推 worker 数 + duty 门控。"""
         self._import_numpy()
         if self.np is None:
-            print("[bandwidth] numpy 不可用，跳过带宽压测", flush=True)
+            print("[bandwidth:cpu] numpy 不可用，跳过", flush=True)
             self.status.report({}, False, {"unavailable": True, "reason": "no_numpy"})
             return
         workers, duty = self._resolve_target()
         if workers is None:
-            print("[bandwidth] 需提供 --theoretical-bandwidth-gb-s 或 --bandwidth-workers",
+            print("[bandwidth:cpu] 需提供 --theoretical-bandwidth-gb-s 或 --bandwidth-workers",
                   flush=True)
             self.status.report({}, False, {"error": "missing_bandwidth_params"})
             return
@@ -720,7 +778,7 @@ class BandwidthStressor:
         burst_s = 0.1
         idle_s = burst_s * (1.0 - duty) / duty if 0.0 < duty < 1.0 else 0.0
         mode = "duty_cycle_open_loop" if duty < 1.0 else "self_measured_open_loop"
-        print(f"[bandwidth] start target={self.target}% workers={workers} duty={duty:.3f} "
+        print(f"[bandwidth:cpu] start target={self.target}% workers={workers} duty={duty:.3f} "
               f"burst={burst_s * 1000:.0f}ms idle={idle_s * 1000:.0f}ms "
               f"buffer={self.buf_bytes // (1024 ** 2)}MiB/worker ({mode})", flush=True)
         started = time.monotonic()
@@ -739,18 +797,110 @@ class BandwidthStressor:
                 total = sum(c[0] for c in self._counters)
                 gbs = (total - prev) / 1e9 / (now - prev_t) if now > prev_t else 0.0
                 prev, prev_t = total, now
-                self.status.report({"workers": workers, "duty": round(duty, 3),
-                                    "measured_gb_s": round(gbs, 2)}, True,
-                                   {"measurement": mode})
+                self.status.report({"cpu_effective_gbps": round(gbs, 2),
+                                    "workers": workers, "duty": round(duty, 3)}, True,
+                                   {"measurement": mode, "mode": "cpu"})
+        finally:
+            self._shutdown()
+
+    def _run_gpu(self, duration: float) -> None:
+        """gpu 模式：MLX elementwise-add 流式读写（纯访存），duty=target/100 开环。"""
+        self._import_mlx()
+        if self.mx is None:
+            print("[bandwidth:gpu] MLX 不可用，跳过", flush=True)
+            self.status.report({}, False, {"unavailable": True, "reason": "no_mlx"})
+            return
+        duty = max(0.01, min(1.0, self.target / 100.0))
+        gate = threading.Event()
+        if duty >= 1.0:
+            gate.set()
+        self._start_gpu(1, gate=gate)
+        burst_s = 0.1
+        idle_s = burst_s * (1.0 - duty) / duty if 0.0 < duty < 1.0 else 0.0
+        print(f"[bandwidth:gpu] start target={self.target}% duty={duty:.3f} "
+              f"burst={burst_s * 1000:.0f}ms idle={idle_s * 1000:.0f}ms "
+              f"buffer={self.buf_bytes // (1024 ** 2)}MiB", flush=True)
+        started = time.monotonic()
+        prev = 0
+        prev_t = time.monotonic()
+        try:
+            while duration <= 0 or time.monotonic() - started < duration:
+                if 0.0 < duty < 1.0:
+                    gate.set()
+                    self._stop.wait(burst_s)
+                    gate.clear()
+                    self._stop.wait(idle_s)
+                else:
+                    self._stop.wait(1.0)
+                now = time.monotonic()
+                total = sum(c[0] for c in self._gpu_counters)
+                gbs = (total - prev) / 1e9 / (now - prev_t) if now > prev_t else 0.0
+                prev, prev_t = total, now
+                self.status.report({"gpu_effective_gbps": round(gbs, 2),
+                                    "duty": round(duty, 3)}, True,
+                                   {"measurement": "gpu_open_loop", "mode": "gpu"})
+        finally:
+            self._shutdown()
+
+    def _run_mixed(self, duration: float) -> None:
+        """mixed 模式：CPU（numpy）+ GPU（MLX）同 gate 并发、各自计数，观察带宽竞争。"""
+        self._import_numpy()
+        self._import_mlx()
+        if self.np is None or self.mx is None:
+            missing = "numpy" if self.np is None else "mlx"
+            print(f"[bandwidth:mixed] 需 numpy + MLX，缺 {missing}", flush=True)
+            self.status.report({}, False, {"unavailable": True, "reason": f"no_{missing}"})
+            return
+        cpu_workers, _ = self._resolve_target()
+        if cpu_workers is None:
+            cpu_workers = max(1, (ncores() or 8) // 2)
+        duty = max(0.01, min(1.0, self.target / 100.0))
+        gate = threading.Event()
+        if duty >= 1.0:
+            gate.set()
+        self._start(cpu_workers, gate=gate)
+        self._start_gpu(1, gate=gate)
+        burst_s = 0.1
+        idle_s = burst_s * (1.0 - duty) / duty if 0.0 < duty < 1.0 else 0.0
+        print(f"[bandwidth:mixed] start target={self.target}% cpu_workers={cpu_workers} "
+              f"gpu=1 duty={duty:.3f} burst={burst_s * 1000:.0f}ms "
+              f"idle={idle_s * 1000:.0f}ms", flush=True)
+        started = time.monotonic()
+        prev_cpu = prev_gpu = 0
+        prev_t = time.monotonic()
+        try:
+            while duration <= 0 or time.monotonic() - started < duration:
+                if 0.0 < duty < 1.0:
+                    gate.set()
+                    self._stop.wait(burst_s)
+                    gate.clear()
+                    self._stop.wait(idle_s)
+                else:
+                    self._stop.wait(1.0)
+                now = time.monotonic()
+                dt = now - prev_t if now > prev_t else 0.0
+                cpu_total = sum(c[0] for c in self._counters)
+                gpu_total = sum(c[0] for c in self._gpu_counters)
+                cpu_gbs = (cpu_total - prev_cpu) / 1e9 / dt if dt > 0 else 0.0
+                gpu_gbs = (gpu_total - prev_gpu) / 1e9 / dt if dt > 0 else 0.0
+                prev_cpu, prev_gpu, prev_t = cpu_total, gpu_total, now
+                self.status.report(
+                    {"mixed_cpu_effective_gbps": round(cpu_gbs, 2),
+                     "mixed_gpu_effective_gbps": round(gpu_gbs, 2),
+                     "mixed_total_effective_gbps": round(cpu_gbs + gpu_gbs, 2),
+                     "cpu_workers": cpu_workers, "duty": round(duty, 3)}, True,
+                    {"measurement": "mixed_open_loop", "mode": "mixed"})
         finally:
             self._shutdown()
 
     def _shutdown(self) -> None:
         self._stop.set()
-        for t in self._threads:
+        for t in self._threads + self._gpu_threads:
             t.join(timeout=2)
         self._threads = []
         self._counters = []
+        self._gpu_threads = []
+        self._gpu_counters = []
 
 
 # --- CLI -------------------------------------------------------------------
@@ -793,6 +943,9 @@ def build_parser() -> argparse.ArgumentParser:
                    help="单 worker 流式吞吐 GB/s（由 --calibrate 实测得到）")
     p.add_argument("--bandwidth-workers", type=int, default=None,
                    help="带宽 worker 数显式覆盖")
+    p.add_argument("--bandwidth-mode", default="mixed", choices=("cpu", "gpu", "mixed"),
+                   help="带宽压测模式：mixed=CPU+GPU 并发（默认）；cpu=仅 CPU 访存；"
+                        "gpu=仅 GPU 访存（MLX）")
     p.add_argument("--buffer-gib", type=float, default=0.25,
                    help="带宽 worker 单缓冲大小 GiB（需大于系统级缓存）")
     p.add_argument("--calibrate", action="store_true",
@@ -847,7 +1000,8 @@ def main(argv: Optional[List[str]] = None) -> int:
                               args.bandwidth_worker_gb_s, args.bandwidth_workers,
                               status, args.buffer_gib,
                               calibration_file=args.calibration_file,
-                              calibrate_out=args.calibrate_out)
+                              calibrate_out=args.calibrate_out,
+                              mode=args.bandwidth_mode)
         if args.calibrate:
             s.calibrate(args.calibrate_seconds)
             return 0

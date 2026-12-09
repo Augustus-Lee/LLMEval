@@ -1,7 +1,7 @@
 # AGENTS.md — LLMEval 跨会话记忆
 
 > 本文件是 LLMEval 在 `/Users/augustus/Desktop/LLMEval` 工作的长期上下文入口。新会话先读这里，再按需读 `docs/` 下的 SOP 与方案。
-> 最后核对：2026-12-02（Asia/Shanghai）。状态会变化，涉及远端机器、模型服务、未提交文件时先重新核实。
+> 最后核对：2026-12-08（Asia/Shanghai）。状态会变化，涉及远端机器、模型服务、未提交文件时先重新核实。
 
 ## 1. 仓库与用户约定
 
@@ -35,6 +35,9 @@
   - `tools/sample_195.py` / `tools/make_stress_shards.py`
   - `tools/calibrate_gpu.py` / `tools/gpu_metrics_stream.py`
   - `tools/gpu_stat_sampler.sh` / `tools/plot_gpu_stat_tsv.py`
+  - `tools/stress_sweep_t2i.sh` / `tools/bench_t2i.py`（Qwen-Image 生图 / mflux）
+  - `tools/stress_sweep_t2v.sh` / `tools/bench_t2v.py`（Wan2.2 生视频 / ComfyUI-GGUF）
+  - `tools/write_t2i_t2v_report.py`（生图/生视频 sweep 报告）
 
 ## 3. 数据集与固定 15 题口径
 
@@ -52,6 +55,9 @@
 - 固定 15 题清单：`results/stress_shards_fixed15/shard_01.jsonl`，每行 `{"dataset_id": "...", "record_index": N}`。
 - 清单只是索引；`bench_accuracy_concurrency.py --query-source manifest` 会用 `data/` 中对应数据把索引还原成 prompt。
 - `sample_195.py` 生成 195 题抽样清单，`make_stress_shards.py` 切成 13 份分片；正式 sweep 只用固定的 `shard_01` 15 题，保持同题配对。
+- 生图固定 10 题：`results/t2i_fixed10/manifest.jsonl`（prompt/seed 内联，GenEval 3 + DPG-Bench 3 + CVTG-2K 2 + ChineseWord 2）。
+- 生视频固定 1 题：`results/t2v_fixed1/manifest.jsonl`（VBench `motion smoothness`）。
+- 生图/生视频清单按 `bench_t2i.py` / `bench_t2v.py --manifest` 直接还原 prompt，不依赖 `data/` 索引。
 
 ## 4. 评测机器与模型
 
@@ -70,6 +76,8 @@
 | Qwen3.8-27B | Splash | 18080 | `Qwen/Qwen3.8-27B` |
 | Qwen3.6-35B-A3B | Splash | 18081 | `Qwen/Qwen3.6-35B-A3B` |
 | Gemma-4-26B-A4B | `mlx_lm.server` | 18091 | `/Users/jiuwen/models/gemma-4-26b-a4b-it-4bit` |
+| Qwen-Image 20B（生图） | mflux（MLX，`~/mflux-bench-venv`） | —（本地进程） | `~/Models/Qwen-Image-8bit/` |
+| Wan2.2 T2V-A14B（生视频） | ComfyUI + ComfyUI-GGUF | 8188 | `~/Models/Wan2.2-T2V-A14B-GGUF/` |
 
 - 远端 Python：`~/AA/.venv-314/bin/python`。
 - `sudo powermetrics` 属于提权命令，需要用户启动或明确授权；脚本只读取已授权的 powermetrics 文件。
@@ -108,6 +116,15 @@ ssh macmini-m5-jiuwen 'cd ~/AA && ./tools/stress_sweep_15min.sh'
 - sweep 结果写入对应模型产物目录，例如 `~/AA/Qwen3.8-27B/results/stress_sweep_<TS>/`。
 - GPU 辅助采样：`./tools/gpu_stat_sampler.sh -i 1 -d <秒> -o <输出.tsv>`。
 - 本地绘图/报告：`tools/plot_gpu_stat_tsv.py`、`tools/write_sweep_report.py`。
+
+### 5.4 生图/生视频 sweep（在远端 `~/AA` 中运行）
+
+```bash
+ssh macmini-m5-jiuwen 'cd ~/AA && ./tools/stress_sweep_t2i.sh'   # 生图 Qwen-Image / mflux
+ssh macmini-m5-jiuwen 'cd ~/AA && ./tools/stress_sweep_t2v.sh'   # 生视频 Wan2.2 / ComfyUI(8188)
+```
+
+- 报告：`tools/write_t2i_t2v_report.py`；操作 SOP：`docs/生图生视频_资源竞争评测_操作SOP.md`。
 
 ## 6. AI 远程操作 Mac mini 规则（本仓库放宽版）
 
@@ -159,6 +176,8 @@ ssh macmini-m5-jiuwen 'cd ~/AA && ./tools/stress_sweep_15min.sh'
 ## 7. 数据与结果风险
 
 - 固定 15 题清单 `results/stress_shards_fixed15/shard_01.jsonl` 是共享只读输入，不要覆盖。
+- 生图/生视频固定清单 `results/t2i_fixed10/manifest.jsonl`、`results/t2v_fixed1/manifest.jsonl` 同样只读共享输入，不要覆盖。
+- `datasets/`（生图/生视频原始评测集数据，含嵌套仓库与大体积二进制）已 gitignore 不入库，只提交 prompt 子集清单与下载脚本。
 - 带宽校准曲线 `results/bandwidth_calibration_clean.json` 是机器级共享资产，远端生成后保持只读。
 - 历史结果（如 `contention_*`）只读引用，不迁移、不清理、不混写进新模型目录。
 - 报告中缺失字段保持 `null`/`-1`，不得补 0 或估算。

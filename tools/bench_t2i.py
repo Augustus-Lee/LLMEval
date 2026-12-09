@@ -173,6 +173,8 @@ def main(argv=None) -> int:
         rec["model_load_s"] = round(load_s, 3)
         ok += 1 if rec["error"] is None else 0
         line = json.dumps(rec, ensure_ascii=False, sort_keys=True)
+        with open(os.path.join(args.out, f"{rec['prompt_id']}.json"), "w", encoding="utf-8") as f:
+            f.write(line + "\n")
         if args.live_counters_file:
             with open(args.live_counters_file, "a", encoding="utf-8") as f:
                 f.write(line + "\n")

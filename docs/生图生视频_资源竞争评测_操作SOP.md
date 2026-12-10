@@ -16,7 +16,7 @@
 | 模型权重 | `~/Models/Qwen-Image-8bit/`（8bit 质量基线）——**未下载** | `~/Models/Wan2.2-T2V-A14B-GGUF/{HighNoise,LowNoise,text_encoders,vae}/`：Q4_K_M 双专家 + `umt5_xxl_fp8` + `wan_2.1_vae`（**下载中**，revision / sha256 见 §13） |
 | **sweep 用 Python**（`PY`） | `~/mflux-bench-venv/bin/python`（mflux + numpy/MLX） | 自动探测：`<REPO>/.venv-314` → `~/AA/.venv-314` → `python3`；preflight 校验 numpy+mlx 可导入 |
 | 服务/端口 | 本地进程（mflux Python API + CLI，无监听端口） | ComfyUI `http://127.0.0.1:8188`（`~/comfyui-bench`；启动约 20s；**当前未启动**，验证后已停） |
-| 固定清单（`MANIFEST`） | `<REPO>/results/t2i_fixed10/manifest.jsonl`（10 题，seed 内联） | `<REPO>/results/t2v_fixed1/manifest.jsonl`（1 题） |
+| 固定清单（`MANIFEST`） | `<REPO>/results/t2i_fixed10_v2.jsonl`（10 题，seed 内联） | `<REPO>/results/t2v_fixed1_v2.jsonl`（1 题） |
 | 校准曲线（`CALIBRATION_FILE`） | 默认 `<REPO>/results/bandwidth_calibration_clean.json`；jiuwen 上实际只在 `~/AA/results/…` → 用**绝对路径只读引用**，勿复制覆盖 | 同左 |
 | powermetrics 输出（`PM_FILE`） | `<ARTIFACT_ROOT>/powermetrics_qwen_image.txt` | `<ARTIFACT_ROOT>/powermetrics_wan22_t2v.txt` |
 | 关键脚本 | `tools/stress_sweep_t2i.sh`、`tools/bench_t2i.py` | `tools/stress_sweep_t2v.sh`、`tools/bench_t2v.py`、`tools/snapshot_t2v_env.py` |
@@ -35,7 +35,7 @@
 | 分辨率 | 1024×1024 | 480p |
 | 步数 / 帧数 / 帧率 | 30 步 | 40 步 / 81 帧 / 16fps |
 | 并发 / batch | 1 / 1 | 1 / 1 |
-| 固定题数 | 10 题（GenEval 3 + DPG-Bench 3 + CVTG-2K 2 + ChineseWord 2） | 1 题（VBench `motion smoothness`） |
+| 固定题数 | 10 题（官方：GenEval 4 + DPG-Bench 3 + CVTG-2K 3；ChineseWord 自建，默认丢弃） | 1 题（官方 VBench `human_action`）；质量线 5 题 `t2v_fixed5_v2` |
 | 耗时量级（预估） | 2–6 分钟/张，完整 sweep 130 张 ≈ 6.5h | 20–60 分钟/条，完整 sweep 13 条 ≈ 4–13h |
 | 内存量级 | 35–45GB（DiT ~20GB + TE bf16 ~14GB + VAE/激活） | 40–55GB |
 
@@ -58,7 +58,7 @@ ssh macmini-m5-jiuwen 'pgrep -afil "splash|comfyui|mflux|resource_stressor|monit
 ssh macmini-m5-jiuwen 'df -h /; vm_stat | head -6; sysctl vm.swapusage'
 
 # 脚本 / 清单 / 校准就位
-ssh macmini-m5-jiuwen 'ls -la ~/LLMEval/tools/stress_sweep_t2i.sh ~/LLMEval/tools/stress_sweep_t2v.sh ~/LLMEval/tools/bench_t2i.py ~/LLMEval/tools/bench_t2v.py ~/LLMEval/tools/snapshot_t2v_env.py ~/LLMEval/tools/workflows/ ~/LLMEval/results/t2i_fixed10/manifest.jsonl ~/LLMEval/results/t2v_fixed1/manifest.jsonl 2>&1'
+ssh macmini-m5-jiuwen 'ls -la ~/LLMEval/tools/stress_sweep_t2i.sh ~/LLMEval/tools/stress_sweep_t2v.sh ~/LLMEval/tools/bench_t2i.py ~/LLMEval/tools/bench_t2v.py ~/LLMEval/tools/snapshot_t2v_env.py ~/LLMEval/tools/workflows/ ~/LLMEval/results/t2i_fixed10_v2.jsonl ~/LLMEval/results/t2v_fixed1_v2.jsonl 2>&1'
 # 带宽校准曲线是机器级共享资产，可能只存在于旧仓库（只读引用，不要复制覆盖）
 ssh macmini-m5-jiuwen 'ls -l ~/LLMEval/results/bandwidth_calibration_clean.json ~/AA/results/bandwidth_calibration_clean.json 2>&1'
 
@@ -84,16 +84,16 @@ ssh macmini-m5-jiuwen 'ls -l ~/Models/Wan2.2-T2V-A14B-GGUF/*/ 2>&1; cat ~/Models
 清单是共享只读输入，**先验证，缺了才同步**：
 
 ```bash
-ssh macmini-m5-jiuwen 'for f in ~/LLMEval/results/t2i_fixed10/manifest.jsonl ~/LLMEval/results/t2v_fixed1/manifest.jsonl; do echo "$f -> $(awk '"'"'NF{c++} END{print c+0}'"'"' "$f")"; done'  # 期望 10 / 1
+ssh macmini-m5-jiuwen 'for f in ~/LLMEval/results/t2i_fixed10_v2.jsonl ~/LLMEval/results/t2v_fixed1_v2.jsonl; do echo "$f -> $(awk '"'"'NF{c++} END{print c+0}'"'"' "$f")"; done'  # 期望 10 / 1
 ```
 
 仅当缺失时，从本地仓库同步（这两个清单已提交进 `origin/main`，`git pull` 即可，不覆盖远端已有文件）：
 
 ```bash
 cd /Users/augustus/Desktop/LLMEval
-for f in results/t2i_fixed10/manifest.jsonl results/t2v_fixed1/manifest.jsonl; do echo "$f -> $(awk 'NF{c++} END{print c+0}' "$f")"; done  # 期望 10 / 1
+for f in results/t2i_fixed10_v2.jsonl results/t2v_fixed1_v2.jsonl; do echo "$f -> $(awk 'NF{c++} END{print c+0}' "$f")"; done  # 期望 10 / 1
 ssh macmini-m5-jiuwen 'cd ~/LLMEval && git fetch --quiet && git pull --ff-only origin main'
-ssh macmini-m5-jiuwen 'cd ~/LLMEval && for f in results/t2i_fixed10/manifest.jsonl results/t2v_fixed1/manifest.jsonl; do echo "$f -> $(awk '"'"'NF{c++} END{print c+0}'"'"' "$f")"; done'
+ssh macmini-m5-jiuwen 'cd ~/LLMEval && for f in results/t2i_fixed10_v2.jsonl results/t2v_fixed1_v2.jsonl; do echo "$f -> $(awk '"'"'NF{c++} END{print c+0}'"'"' "$f")"; done'
 ```
 
 ## 3. 阶段 2：启动推理服务（R2，须批准）
@@ -125,7 +125,7 @@ ssh macmini-m5-jiuwen 'curl -fsS http://127.0.0.1:8188/object_info -o /tmp/objin
 
 # 2) 只校验 workflow 模板（不生成视频）：结构 / 占位符 / class_type / 输入类型 / 权重名与 --quant 一致性
 ssh macmini-m5-jiuwen 'cd ~/LLMEval && ~/AA/.venv-314/bin/python tools/bench_t2v.py \
-  --manifest results/t2v_fixed1/manifest.jsonl --out /tmp/t2v_validate \
+  --manifest results/t2v_fixed1_v2.jsonl --out /tmp/t2v_validate \
   --workflow tools/workflows/wan22_t2v_a14b_gguf_api.json --validate-workflow'
 ```
 
@@ -180,7 +180,7 @@ stressor/monitor/bench 进程、磁盘与 swap 水位、workflow 模板校验）
 |---|---|---|
 | `REPO` | 脚本所在仓库根（`tools/` 的上一级） | 仓库根，脚本会 `cd` 进去 |
 | `PY` | `<REPO>/.venv-314` → `~/AA/.venv-314` → `python3` | 需能 `import numpy, mlx.core`（preflight 校验） |
-| `MANIFEST` | `<REPO>/results/t2v_fixed1/manifest.jsonl` | 固定 1 题清单 |
+| `MANIFEST` | `<REPO>/results/t2v_fixed1_v2.jsonl` | 固定 1 题清单 |
 | `WORKFLOW` | `<REPO>/tools/workflows/wan22_t2v_a14b_gguf_api.json` | API 格式模板 |
 | `CALIBRATION_FILE` | `<REPO>/results/bandwidth_calibration_clean.json` | 机器级共享只读资产；缺失即 ABORT，用绝对路径引用旧仓库那份 |
 | `ARTIFACT_ROOT` | `<REPO>/results/<MODEL_NAME>` | 产物根（仓库 `.gitignore` 已忽略 `results/*/`） |
@@ -269,7 +269,7 @@ python3 tools/write_t2i_t2v_report.py \
 | 线 | 判分口径 | 当前状态 |
 |---|---|---|
 | 生图 GenEval/DPG 子集 | 官方检测器能跑就评分，否则 VLM + 人工兜底 | 判分脚本待补 |
-| 生图文字渲染 CVTG/ChineseWord | OCR（PaddleOCR/EasyOCR）字符/词命中率 | 判分脚本待补 |
+| 生图文字渲染 CVTG-2K | OCR（PaddleOCR/EasyOCR）字符/词命中率（ChineseWord 自建，默认丢弃） | 判分脚本待补 |
 | 生视频 VBench 子集 | 官方辅助模型 DINO/RAFT/AMT/MUSIQ/LAION-aesthetic 分维度出分 | 判分脚本待补，辅助模型需额外下载（R2） |
 | 兜底 | VLM 裁判 = mlx-vlm + Qwen3.8-27B（1–5 分 rubric），**只作辅助不替代人工** | 沿用文本线 |
 
@@ -283,7 +283,7 @@ python3 tools/write_t2i_t2v_report.py \
 4. **baseline 档语义**：`run_dim baseline 0` 无 stressor，是正常表现对照；其余 12 档才有 stressor。
 5. **质量结论口径**：本机性能数据 ≠ 官方质量分数，二者分报告呈现；4/6bit 与 8bit 质量基线分开，不进同一总分。
 6. **量化口径**：生视频质量基调价 Q4_K_M，Q8_0 只在冒烟确认内存可行后启用；Lightning 4 步 LoRA 只进性能对照，不进质量基线。
-7. **固定清单 / 校准曲线只读**：`t2i_fixed10`、`t2v_fixed1`、`bandwidth_calibration_clean.json` 是共享输入，勿覆盖；
+7. **固定清单 / 校准曲线只读**：`t2i_fixed10_v2`、`t2v_fixed1_v2`、`t2v_fixed5_v2`、`bandwidth_calibration_clean.json` 是共享输入，勿覆盖（旧 `t2i_fixed10`/`t2v_fixed1` 保留但非默认）；
    校准曲线用 `CALIBRATION_FILE` **绝对路径只读引用**（jiuwen 上在 `~/AA/results/`），不要复制进新仓库覆盖。
    清单末尾可能没有换行 → `wc -l` 会算成 0，统计一律用 `awk 'NF{c++} END{print c+0}'`。
 8. **同题配对**：跨 13 档必须同 prompt_id + seed + 分辨率 + 步数/帧数；ComfyUI workflow JSON 与 mflux 参数全量存档进 results。
@@ -313,7 +313,7 @@ python3 tools/write_t2i_t2v_report.py \
 | 每档子目录 | `…/${dim}_${tier}/`（`bench/` + `bench/warmup/` + `monitor/` + `stressor_status.jsonl` + `workload.jsonl` + `sysmem_before/after.txt`） | 同左 |
 | 启动器日志/PID | `<ARTIFACT_ROOT>/stress_sweep_run_<TS>.log` + `stress_sweep_t2i.pid` | `<ARTIFACT_ROOT>/stress_sweep_run_<TS>.log` + `stress_sweep_t2v.pid` |
 | 环境/口径快照 | `<sweep 根>/env.json`（机器、GPU 核、git HEAD、ComfyUI 版本、权重清单、workflow/清单/校准曲线 sha256、参数） | 同左 |
-| 固定清单（只读） | `<REPO>/results/t2i_fixed10/manifest.jsonl` | `<REPO>/results/t2v_fixed1/manifest.jsonl` |
+| 固定清单（只读） | `<REPO>/results/t2i_fixed10_v2.jsonl` | `<REPO>/results/t2v_fixed1_v2.jsonl` |
 | 校准曲线（只读） | `CALIBRATION_FILE`（jiuwen：`~/AA/results/bandwidth_calibration_clean.json`） | 同左 |
 | ComfyUI 环境（只读留档） | `~/comfyui-bench/{INSTALL_NOTES.md,requirements-lock.txt,comfy.log}` | 同左 |
 | 权重（只读） | `~/Models/Wan2.2-T2V-A14B-GGUF/{HighNoise,LowNoise,text_encoders,vae}/` + `sha256_results.tsv` | 同左 |

@@ -9,7 +9,7 @@
 #
 # 前置条件：
 #   1) ~/mflux-bench-venv 就绪（mflux 独立环境，不污染文本 ~/mlx-bench-venv）
-#   2) 固定生图 10 题清单 <REPO>/results/t2i_fixed10/manifest.jsonl（seed 内联，同题配对）
+#   2) 固定生图 10 题清单 <REPO>/results/t2i_fixed10_v2.jsonl（官方 v2，seed 内联，同题配对）
 #   3) 带宽校准曲线 ${CALIBRATION_FILE}（机器级共享只读资产；新仓库可能没有，用绝对路径引用，勿复制覆盖）
 #   4) powermetrics 由用户手动启动并 -o 指向 ${PM_FILE}（AI 不代启）
 #
@@ -46,7 +46,7 @@ case "$PY" in
   */*) : ;;
   *) _py_resolved="$(command -v "$PY" 2>/dev/null || true)"; [ -n "$_py_resolved" ] && PY="$_py_resolved" ;;
 esac
-MANIFEST="${MANIFEST:-$REPO/results/t2i_fixed10/manifest.jsonl}"
+MANIFEST="${MANIFEST:-$REPO/results/t2i_fixed10_v2.jsonl}"
 CALIBRATION_FILE="${CALIBRATION_FILE:-$REPO/results/bandwidth_calibration_clean.json}"
 PM_FILE="${PM_FILE:-$MD/powermetrics_qwen_image.txt}"
 [ -f "$MANIFEST" ] || { echo "[sweep] ERROR: 生图清单不存在: $MANIFEST" >&2; exit 1; }

@@ -55,8 +55,8 @@
 - 固定 15 题清单：`results/stress_shards_fixed15/shard_01.jsonl`，每行 `{"dataset_id": "...", "record_index": N}`。
 - 清单只是索引；`bench_accuracy_concurrency.py --query-source manifest` 会用 `data/` 中对应数据把索引还原成 prompt。
 - `sample_195.py` 生成 195 题抽样清单，`make_stress_shards.py` 切成 13 份分片；正式 sweep 只用固定的 `shard_01` 15 题，保持同题配对。
-- 生图固定 10 题：`results/t2i_fixed10/manifest.jsonl`（prompt/seed 内联，GenEval 3 + DPG-Bench 3 + CVTG-2K 2 + ChineseWord 2）。
-- 生视频固定 1 题：`results/t2v_fixed1/manifest.jsonl`（VBench `motion smoothness`）。
+- 生图固定 10 题（**官方 v2 默认**）：`results/t2i_fixed10_v2.jsonl`（prompt/seed 内联；GenEval 4 + DPG-Bench 3 + CVTG-2K 3；**ChineseWord 自建非官方，默认丢弃**）。
+- 生视频固定 1 题（**官方 v2 默认**）：`results/t2v_fixed1_v2.jsonl`（VBench `human_action`）；质量线 5 题：`results/t2v_fixed5_v2.jsonl`。
 - 生图/生视频清单按 `bench_t2i.py` / `bench_t2v.py --manifest` 直接还原 prompt，不依赖 `data/` 索引。
 
 ## 4. 评测机器与模型
@@ -192,7 +192,7 @@ ssh macmini-m5-jiuwen 'cd ~/AA && ./tools/stress_sweep_t2v.sh'   # 生视频 Wan
 ## 7. 数据与结果风险
 
 - 固定 15 题清单 `results/stress_shards_fixed15/shard_01.jsonl` 是共享只读输入，不要覆盖。
-- 生图/生视频固定清单 `results/t2i_fixed10/manifest.jsonl`、`results/t2v_fixed1/manifest.jsonl` 同样只读共享输入，不要覆盖。
+- 生图/生视频固定清单（v2 为默认）`results/t2i_fixed10_v2.jsonl`、`results/t2v_fixed1_v2.jsonl`、`results/t2v_fixed5_v2.jsonl` 同样只读共享输入，不要覆盖；旧 `results/t2i_fixed10/`、`results/t2v_fixed1/` 保留只读但不再作为默认。
 - `datasets/`（生图/生视频原始评测集数据，含嵌套仓库与大体积二进制）已 gitignore 不入库，只提交 prompt 子集清单与下载脚本。
 - 带宽校准曲线 `results/bandwidth_calibration_clean.json` 是机器级共享资产，远端生成后保持只读。
 - 历史结果（如 `contention_*`）只读引用，不迁移、不清理、不混写进新模型目录。

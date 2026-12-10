@@ -1,0 +1,5 @@
+{"prompt_id": "vbench_00", "benchmark": "VBench", "category": "subject_consistency", "prompt": "a person swimming in ocean", "src": "official", "source_file": "datasets/subsets/vbench_subset.jsonl", "seed": 42}
+{"prompt_id": "vbench_01", "benchmark": "VBench", "category": "temporal_flickering", "prompt": "In a still frame, a stop sign", "src": "official", "source_file": "datasets/subsets/vbench_subset.jsonl", "seed": 43}
+{"prompt_id": "vbench_02", "benchmark": "VBench", "category": "overall_consistency", "prompt": "Close up of grapes on a rotating table.", "src": "official", "source_file": "datasets/subsets/vbench_subset.jsonl", "seed": 44}
+{"prompt_id": "vbench_03", "benchmark": "VBench", "category": "object_class", "prompt": "a person", "src": "official", "source_file": "datasets/subsets/vbench_subset.jsonl", "seed": 45}
+{"prompt_id": "vbench_04", "benchmark": "VBench", "category": "human_action", "prompt": "A person is riding a bike", "src": "official", "source_file": "datasets/subsets/vbench_subset.jsonl", "seed": 46}

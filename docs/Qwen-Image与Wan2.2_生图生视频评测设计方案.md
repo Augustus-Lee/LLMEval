@@ -12,6 +12,7 @@
 > 4. ComfyUI 装在 **Python 3.14.8 + torch 2.15.0**（MPS 可用），上游未验证 3.14；`comfyui-workflow-templates` 主动跳过（仅影响前端模板库）。
 > 5. 系统无 ffmpeg，由 `imageio-ffmpeg` 自带二进制满足 `VHS_VideoCombine`（无需 brew 装 ffmpeg）。
 > 6. §4.3 的耗时 / 内存数字仍是**量级预估**，冒烟实测后才会替换；§8 待确认项中「框架组合」「视频量化」已有结论，「是否采 powermetrics」「裁判模型」仍待定。
+> 7. **固定清单已改官方 v2 并设为脚本默认**（`t2i_fixed10_v2` / `t2v_fixed1_v2` / `t2v_fixed5_v2`）；**ChineseWord 自建，默认丢弃**。
 
 ---
 

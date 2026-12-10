@@ -16,7 +16,7 @@ VideoHelperSuite 的机器上跑一次校验：
 
 ```bash
 ssh macmini-m5-jiuwen 'cd ~/AA && .venv-314/bin/python tools/bench_t2v.py \
-  --manifest results/t2v_fixed1/manifest.jsonl --out /tmp/t2v_validate \
+  --manifest results/t2v_fixed1_v2.jsonl --out /tmp/t2v_validate \
   --workflow tools/workflows/wan22_t2v_a14b_gguf_api.json --validate-workflow'
 ```
 

@@ -10,7 +10,7 @@
 # 前置条件：
 #   1) ComfyUI 已就绪并监听 127.0.0.1:${PORT}（独立 ~/comfyui-bench 目录 + venv）
 #   2) workflow 模板（API 格式）就位：${WORKFLOW}，默认 <REPO>/tools/workflows/wan22_t2v_a14b_gguf_api.json
-#   3) 固定生视频 1 题清单 <REPO>/results/t2v_fixed1/manifest.jsonl（seed 内联，同题配对）
+#   3) 固定生视频 1 题清单 <REPO>/results/t2v_fixed1_v2.jsonl（官方 v2，seed 内联，同题配对）
 #   4) 带宽校准曲线 ${CALIBRATION_FILE}（机器级共享只读资产；新仓库可能没有，用绝对路径引用，勿复制覆盖）
 #   5) powermetrics 由用户手动启动并 -o 指向 ${PM_FILE}（AI 不代启）
 #
@@ -59,7 +59,7 @@ case "$PY" in
   *) _py_resolved="$(command -v "$PY" 2>/dev/null || true)"; [ -n "$_py_resolved" ] && PY="$_py_resolved" ;;
 esac
 
-MANIFEST="${MANIFEST:-$REPO/results/t2v_fixed1/manifest.jsonl}"
+MANIFEST="${MANIFEST:-$REPO/results/t2v_fixed1_v2.jsonl}"
 # 带宽校准曲线：机器级共享只读资产，新仓库可能没有 → 用绝对路径引用，不要复制覆盖
 CALIBRATION_FILE="${CALIBRATION_FILE:-$REPO/results/bandwidth_calibration_clean.json}"
 PM_FILE="${PM_FILE:-$MD/powermetrics_wan22_t2v.txt}"

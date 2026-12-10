@@ -1,0 +1,1 @@
+{"prompt_id": "vbench_04", "benchmark": "VBench", "category": "human_action", "prompt": "A person is riding a bike", "src": "official", "source_file": "datasets/subsets/vbench_subset.jsonl", "seed": 42}

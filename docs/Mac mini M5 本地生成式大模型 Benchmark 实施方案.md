@@ -590,12 +590,12 @@ CPU 和 GPU 压力等级分别校准：
 
 - 每题固定 seed（建议 seed=42 起逐题递增，或统一 seed 列表），跨 13 档完全一致；分辨率 1024×1024、30 步、8bit 质量基线，产出逐条落盘 + SHA256。
 - 判分：题 1–6 用官方检测器 / VLM + 人工，题 7–10 用 OCR（字符/词命中率）。本清单与 §3.1 质量子集的类别对齐（GenEval / DPG / CVTG-2K / ChineseWord）。
-- 清单落盘为 manifest：`results/t2i_fixed10/manifest.jsonl`（字段 `prompt_id / benchmark / category / prompt / seed`），harness `bench_t2i.py` 用 `--manifest` 读取。
+- 清单落盘为 manifest：`results/t2i_fixed10_v2.jsonl`（官方 v2；字段 `prompt_id / benchmark / category / prompt / seed`），harness `bench_t2i.py` 用 `--manifest` 读取。
 
 **固定生视频 1 题清单（每档共用，同题配对）：**
 
 - VBench `motion smoothness`：`A red car driving down a city street, with buildings on both sides.`（seed=42；480p×81 帧×16fps×40 步，量化 Q4_K_M 或 Q8_0 以冒烟内存定）。
-- 清单落盘为 manifest：`results/t2v_fixed1/manifest.jsonl`，harness `bench_t2v.py` 用 `--manifest` 读取。
+- 清单落盘为 manifest：`results/t2v_fixed1_v2.jsonl`（官方 v2；质量线 5 题用 `t2v_fixed5_v2.jsonl`），harness `bench_t2v.py` 用 `--manifest` 读取。
 
 ### **7.1 运行规则**
 

@@ -280,26 +280,32 @@ def _input_specs(cls_info: dict) -> Dict[str, Any]:
 def _check_input_value(name: str, value: Any, spec: Any, node_ids: Set[str]) -> Optional[str]:
     t = spec[0] if isinstance(spec, (list, tuple)) and spec else None
     if isinstance(t, list):  # 枚举 / combo
-        if isinstance(value, str) and value not in t:
+        if not isinstance(value, str):
+            return f"{name}={value!r} 应为可选列表中的字符串（共 {len(t)} 项），实际类型 {type(value).__name__}"
+        if value not in t:
             return f"{name}={value!r} 不在可选列表（共 {len(t)} 项）"
         return None
     if t == "INT":
         if isinstance(value, bool) or not isinstance(value, int):
             return f"{name} 应为 INT，实际 {value!r}"
-    elif t == "FLOAT":
+        return None
+    if t == "FLOAT":
         if isinstance(value, bool) or not isinstance(value, (int, float)):
             return f"{name} 应为 FLOAT，实际 {value!r}"
-    elif t == "STRING":
+        return None
+    if t == "STRING":
         if not isinstance(value, str):
             return f"{name} 应为 STRING，实际 {value!r}"
-    elif t == "BOOLEAN":
+        return None
+    if t == "BOOLEAN":
         if not isinstance(value, bool):
             return f"{name} 应为 BOOLEAN，实际 {value!r}"
-    else:
-        # MODEL / CLIP / VAE / LATENT / IMAGE 等链接型输入：[节点 id, 输出口]
-        if isinstance(value, list) and len(value) == 2 and isinstance(value[0], str):
-            if value[0] not in node_ids:
-                return f"{name} 链接到不存在的节点 {value[0]}"
+        return None
+    if t is None:
+        return None
+    # MODEL / CLIP / VAE / LATENT / IMAGE 等链接型输入：[节点 id, 输出口]
+    if not (isinstance(value, list) and len(value) == 2 and isinstance(value[0], str) and value[0] in node_ids):
+        return f"{name} 应为 [节点id, 输出口] 形式的链接，实际 {value!r}"
     return None
 
 

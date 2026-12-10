@@ -10,6 +10,8 @@ import hashlib
 import io
 import json
 import os
+import re
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -291,9 +293,16 @@ class TestT2vValidate(unittest.TestCase):
         joined = "\n".join(rep2["errors"])
         self.assertIn("NotInstalledNode", joined)
         self.assertIn("不在可选列表", joined)
-        self.assertIn("不存在的节点 99", joined)
+        self.assertIn("应为 [节点id, 输出口] 形式的链接，实际 ['99', 0]", joined)
         self.assertIn("缺少必填输入 batch_size", joined)
         self.assertTrue(rep2["hints"])  # 给出可选 .gguf 列表便于修模板
+
+    def test_combo_enum_rejects_boolean(self):
+        # 回归：枚举/combo 传布尔值曾被漏检（静态校验放过，ComfyUI 运行时 400 拒绝）。
+        bad = json.loads(json.dumps(MINI_TPL))
+        bad["8"]["inputs"]["sampler_name"] = True
+        rep = validate_workflow(bad, self._mapping(), OBJ_INFO, "Q4_K_M")
+        self.assertIn("应为可选列表中的字符串", "\n".join(rep["errors"]))
 
     def test_unknown_input_name_is_error(self):
         bad = json.loads(json.dumps(MINI_TPL))
@@ -531,6 +540,70 @@ class TestT2vMain(unittest.TestCase):
         rc, fake, _o, _l, _rec = self._run(["--warmup", "0", "--free-after"])
         self.assertEqual(rc, 0)
         self.assertTrue(fake.freed)
+
+
+class TestSweepScripts(unittest.TestCase):
+    """sweep 脚本回归：路径必须可配、不得硬编码到别的仓库。"""
+
+    ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    T2V = os.path.join(ROOT, "tools", "stress_sweep_t2v.sh")
+    T2I = os.path.join(ROOT, "tools", "stress_sweep_t2i.sh")
+
+    def _read(self, path):
+        with open(path, encoding="utf-8") as f:
+            return f.read()
+
+    def test_bash_syntax_ok(self):
+        for path in (self.T2V, self.T2I):
+            r = subprocess.run(["bash", "-n", path], capture_output=True, text=True)
+            self.assertEqual(r.returncode, 0, f"{path}: {r.stderr}")
+
+    def test_t2v_paths_are_configurable(self):
+        s = self._read(self.T2V)
+        # 仓库根从脚本位置推导，不硬编码 ~/AA
+        self.assertIn('SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"', s)
+        self.assertIn('REPO="${REPO:-$(cd "$SCRIPT_DIR/.." && pwd)}"', s)
+        self.assertNotIn('cd "$HOME/AA"', s)
+        for var in ("PY", "MANIFEST", "WORKFLOW", "CALIBRATION_FILE", "ARTIFACT_ROOT", "PM_FILE"):
+            self.assertIn(f'{var}="${{{var}:-', s, f"{var} 未做成可覆盖")
+        # 校准曲线走可配绝对路径，不再用相对 results/...
+        self.assertIn('--calibration-file "$CALIBRATION_FILE"', s)
+        self.assertNotIn("--calibration-file results/bandwidth_calibration_clean.json", s)
+        # 清单行数用 awk（清单末尾无换行时 wc -l 会算成 0）
+        self.assertIn("awk 'NF{c++} END{print c+0}' \"$MANIFEST\"", s)
+
+    def test_t2i_paths_are_configurable(self):
+        s = self._read(self.T2I)
+        self.assertIn('REPO="${REPO:-$(cd "$SCRIPT_DIR/.." && pwd)}"', s)
+        self.assertIn('--calibration-file "$CALIBRATION_FILE"', s)
+        self.assertNotIn("--calibration-file results/bandwidth_calibration_clean.json", s)
+        self.assertNotIn('MANIFEST="$HOME/AA/results/t2i_fixed10/manifest.jsonl"', s)
+
+    def test_no_var_followed_by_non_ascii(self):
+        # bash 多字节 locale 下 $PY缺 会被当成变量名 PY缺，set -u 直接 unbound variable
+        for path in (self.T2V, self.T2I):
+            s = self._read(path)
+            hits = re.findall(r"\$[A-Za-z_][A-Za-z0-9_]*[^\x00-\x7F]", s)
+            self.assertEqual(hits, [], f"{os.path.basename(path)} 存在未加花括号的变量: {hits}")
+
+    def test_snapshot_records_calibration_file(self):
+        d = tempfile.mkdtemp(prefix="snap_")
+        cal = os.path.join(d, "cal.json")
+        with open(cal, "w", encoding="utf-8") as f:
+            f.write('{"x": 1}')
+        out = os.path.join(d, "env.json")
+        r = subprocess.run(
+            [sys.executable, os.path.join(self.ROOT, "tools", "snapshot_t2v_env.py"),
+             "--out", out, "--repo", self.ROOT, "--calibration-file", cal,
+             "--comfyui-url", "http://127.0.0.1:1"],
+            capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        with open(out, encoding="utf-8") as f:
+            env = json.load(f)
+        self.assertTrue(env["calibration_file"]["exists"])
+        self.assertEqual(env["calibration_file"]["path"], cal)
+        self.assertTrue(env["calibration_file"]["sha256"])
+        self.assertFalse(env["comfyui"]["reachable"])
 
 
 if __name__ == "__main__":

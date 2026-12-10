@@ -3,24 +3,27 @@
 > 目的：让后续会话直接照本操作生图（Qwen-Image / mflux）与生视频（Wan2.2 / ComfyUI-GGUF）的资源竞争 sweep，不必重新推导命令与口径。
 > 与文本线 `stress_sweep_15min/35b/...` 同源：13 档同题配对、单并发 batch=1，stressor 参数与语义完全一致，只把「Splash 服务 + API bench」换成生图/生视频 harness。
 > 依据文档：《Mac mini M5 本地生成式大模型 Benchmark 实施方案.md》（v1.1）、《Qwen-Image与Wan2.2_生图生视频评测设计方案.md》。
-> 最后整理：2026-12-08。状态会变化，涉及远端权重/环境/未提交脚本时先 R0 重新核实。
+> 最后整理：2026-12-09（新增 ComfyUI 环境 / 自定义节点 / 权重下载记录，见 §13）。状态会变化，涉及远端权重/环境/未提交脚本时先 R0 重新核实。
 
 ## 0. 硬性前提（每次先核对）
 
 | 项 | 生图（Qwen-Image） | 生视频（Wan2.2） |
 |---|---|---|
 | 远端别名 | `macmini-m5-jiuwen`（评测机不固定，以用户点名/文档为准） | 同左 |
-| 工作目录 | `~/AA` | `~/AA` |
-| 推理框架 | mflux 0.24.0（MLX 原生） | ComfyUI + city96/ComfyUI-GGUF（torch MPS） |
-| **产物目录** | `~/AA/Qwen-Image/results/…` | `~/AA/Wan2.2-T2V-A14B/results/…` |
-| 模型权重 | `~/Models/Qwen-Image-8bit/`（8bit 质量基线） | `~/Models/Wan2.2-T2V-A14B-GGUF/`（Q4_K_M 为主）+ T5 + VAE |
-| **sweep 用 Python** | `~/mflux-bench-venv/bin/python`（含 mflux + monitor/stressor 的 numpy/MLX） | `~/AA/.venv-314/bin/python`（项目 venv，numpy+MLX+HTTP/ws 客户端） |
-| 服务/端口 | 本地进程（mflux Python API + CLI，无监听端口） | ComfyUI `http://127.0.0.1:8188`（独立 `~/comfyui-bench` 目录 + venv） |
-| 固定清单 | `~/AA/results/t2i_fixed10/manifest.jsonl`（10 题，seed 内联） | `~/AA/results/t2v_fixed1/manifest.jsonl`（1 题） |
-| 校准曲线 | `~/AA/results/bandwidth_calibration_clean.json`（机器级共享，只读） | 同左 |
-| powermetrics 输出 | `~/AA/Qwen-Image/powermetrics_qwen_image.txt` | `~/AA/Wan2.2-T2V-A14B/powermetrics_wan22_t2v.txt` |
+| 工作目录（`REPO`） | `~/LLMEval`（jiuwen 当前仓库；脚本从自身位置推导，可用 `REPO=` 覆盖） | 同左 |
+| 推理框架 | mflux 0.24.0（MLX 原生）——**未安装** | **已装**：ComfyUI `f45d1ff5` + ComfyUI-GGUF `6ea2651e` + VideoHelperSuite `775ae69`（`~/comfyui-bench`，Python 3.14.8 + torch 2.15.0，MPS 可用） |
+| **产物目录**（`ARTIFACT_ROOT`） | `<REPO>/results/Qwen-Image/…` | `<REPO>/results/Wan2.2-T2V-A14B/…` |
+| 模型权重 | `~/Models/Qwen-Image-8bit/`（8bit 质量基线）——**未下载** | `~/Models/Wan2.2-T2V-A14B-GGUF/{HighNoise,LowNoise,text_encoders,vae}/`：Q4_K_M 双专家 + `umt5_xxl_fp8` + `wan_2.1_vae`（**下载中**，revision / sha256 见 §13） |
+| **sweep 用 Python**（`PY`） | `~/mflux-bench-venv/bin/python`（mflux + numpy/MLX） | 自动探测：`<REPO>/.venv-314` → `~/AA/.venv-314` → `python3`；preflight 校验 numpy+mlx 可导入 |
+| 服务/端口 | 本地进程（mflux Python API + CLI，无监听端口） | ComfyUI `http://127.0.0.1:8188`（`~/comfyui-bench`；启动约 20s；**当前未启动**，验证后已停） |
+| 固定清单（`MANIFEST`） | `<REPO>/results/t2i_fixed10/manifest.jsonl`（10 题，seed 内联） | `<REPO>/results/t2v_fixed1/manifest.jsonl`（1 题） |
+| 校准曲线（`CALIBRATION_FILE`） | 默认 `<REPO>/results/bandwidth_calibration_clean.json`；jiuwen 上实际只在 `~/AA/results/…` → 用**绝对路径只读引用**，勿复制覆盖 | 同左 |
+| powermetrics 输出（`PM_FILE`） | `<ARTIFACT_ROOT>/powermetrics_qwen_image.txt` | `<ARTIFACT_ROOT>/powermetrics_wan22_t2v.txt` |
 | 关键脚本 | `tools/stress_sweep_t2i.sh`、`tools/bench_t2i.py` | `tools/stress_sweep_t2v.sh`、`tools/bench_t2v.py`、`tools/snapshot_t2v_env.py` |
 | workflow 模板 | —（mflux 无 workflow） | `tools/workflows/wan22_t2v_a14b_gguf_api.json`（**脚手架，待远端核对**）+ `tools/workflows/README.md` |
+| 模型目录映射 | — | `~/comfyui-bench/extra_model_paths.yaml` **只读引用** `~/Models/Wan2.2-T2V-A14B-GGUF`（不复制 26GB）；loader 路径键需与 `unet` / `clip` / `vae` 对齐 |
+| ffmpeg | — | 系统无 ffmpeg；`imageio-ffmpeg` 自带 `ffmpeg-macos-aarch64-v9.0`，**无需 brew 装 ffmpeg** |
+| 网络约束 | 本机无外网 → 下载只能在远端做 | HF 直连不稳；hf-mirror 会降速；**ModelScope 最稳且 sha256 与 HF 一致**；GitHub 直连不可达（走 `gh-proxy.com` / `codeload.github.com`）；pip 全局为清华镜像（滞后最新包，缺包时单包走真 PyPI） |
 
 > 环境隔离底线：**绝不向文本基线 `~/mlx-bench-venv` 装 mflux/torch/diffusers/ComfyUI 依赖**；生图/生视频各自独立 venv，不与文本线互污染。
 
@@ -55,32 +58,42 @@ ssh macmini-m5-jiuwen 'pgrep -afil "splash|comfyui|mflux|resource_stressor|monit
 ssh macmini-m5-jiuwen 'df -h /; vm_stat | head -6; sysctl vm.swapusage'
 
 # 脚本 / 清单 / 校准就位
-ssh macmini-m5-jiuwen 'ls -la ~/AA/tools/stress_sweep_t2i.sh ~/AA/tools/stress_sweep_t2v.sh ~/AA/tools/bench_t2i.py ~/AA/tools/bench_t2v.py ~/AA/results/bandwidth_calibration_clean.json ~/AA/results/t2i_fixed10/manifest.jsonl ~/AA/results/t2v_fixed1/manifest.jsonl 2>&1'
+ssh macmini-m5-jiuwen 'ls -la ~/LLMEval/tools/stress_sweep_t2i.sh ~/LLMEval/tools/stress_sweep_t2v.sh ~/LLMEval/tools/bench_t2i.py ~/LLMEval/tools/bench_t2v.py ~/LLMEval/tools/snapshot_t2v_env.py ~/LLMEval/tools/workflows/ ~/LLMEval/results/t2i_fixed10/manifest.jsonl ~/LLMEval/results/t2v_fixed1/manifest.jsonl 2>&1'
+# 带宽校准曲线是机器级共享资产，可能只存在于旧仓库（只读引用，不要复制覆盖）
+ssh macmini-m5-jiuwen 'ls -l ~/LLMEval/results/bandwidth_calibration_clean.json ~/AA/results/bandwidth_calibration_clean.json 2>&1'
 
 # 权重 / 环境就位（不存在则属待下载/待建，逐项 R2 批准）
 ssh macmini-m5-jiuwen 'ls -ld ~/Models/Qwen-Image-8bit ~/Models/Wan2.2-T2V-A14B-GGUF ~/mflux-bench-venv ~/comfyui-bench 2>&1'
+
+# ComfyUI / 自定义节点 / 权重就位（2026-12-09 新增）
+ssh macmini-m5-jiuwen 'ls -l ~/comfyui-bench/INSTALL_NOTES.md ~/comfyui-bench/requirements-lock.txt 2>&1; ls -1 ~/comfyui-bench/custom_nodes'
+ssh macmini-m5-jiuwen 'cd ~/comfyui-bench && git rev-parse HEAD; for d in custom_nodes/ComfyUI-GGUF custom_nodes/ComfyUI-VideoHelperSuite; do printf "%s %s\n" "$d" "$(git -C $d rev-parse HEAD)"; done'
+ssh macmini-m5-jiuwen 'ls -l ~/Models/Wan2.2-T2V-A14B-GGUF/*/ 2>&1; cat ~/Models/Wan2.2-T2V-A14B-GGUF/sha256_results.tsv 2>/dev/null || echo "(尚无校验结果)"'
 ```
 
 判据：
 - 8188 端口空闲（无旧 ComfyUI 残留）；无旧 sweep/stressor/monitor/bench 进程。
-- 生的两个清单存在且行数 10 / 1；缺则走 §2。
+- 两个清单存在且**非空行数** 10 / 1（清单末尾可能无换行，`wc -l` 会少算一行，用 `awk 'NF{c++} END{print c+0}'`）；缺则走 §2。
+- 带宽校准曲线可定位到（`CALIBRATION_FILE` 指向的路径存在）；缺则 bandwidth 四档无法反推目标，sweep 会直接 ABORT。
 - 磁盘充足、swap 低水位、内存空闲（视频线尤其：叠 stressor 前确认 available 足够，否则先关无关应用）。
+- ComfyUI 与两个节点存在且 commit 与 §13 记录一致；`requirements-lock.txt` / `INSTALL_NOTES.md` 在位。
+- 4 个权重文件大小与 §13 一致、`sha256_results.tsv` 全为 `OK`；缺任一项不得开跑（模型目录映射未配好时 `--validate-workflow` 会报权重名不匹配）。
 
 ## 2. 阶段 1：固定清单验证 / 同步（R1/R2）
 
 清单是共享只读输入，**先验证，缺了才同步**：
 
 ```bash
-ssh macmini-m5-jiuwen 'wc -l ~/AA/results/t2i_fixed10/manifest.jsonl; wc -l ~/AA/results/t2v_fixed1/manifest.jsonl'  # 期望 10 / 1
+ssh macmini-m5-jiuwen 'for f in ~/LLMEval/results/t2i_fixed10/manifest.jsonl ~/LLMEval/results/t2v_fixed1/manifest.jsonl; do echo "$f -> $(awk '"'"'NF{c++} END{print c+0}'"'"' "$f")"; done'  # 期望 10 / 1
 ```
 
 仅当缺失时，从本地仓库同步（这两个清单已提交进 `origin/main`，`git pull` 即可，不覆盖远端已有文件）：
 
 ```bash
 cd /Users/augustus/Desktop/LLMEval
-wc -l results/t2i_fixed10/manifest.jsonl results/t2v_fixed1/manifest.jsonl  # 期望 10 / 1
-ssh macmini-m5-jiuwen 'cd ~/AA && git fetch --quiet && git pull --ff-only origin main'
-ssh macmini-m5-jiuwen 'wc -l ~/AA/results/t2i_fixed10/manifest.jsonl ~/AA/results/t2v_fixed1/manifest.jsonl'
+for f in results/t2i_fixed10/manifest.jsonl results/t2v_fixed1/manifest.jsonl; do echo "$f -> $(awk 'NF{c++} END{print c+0}' "$f")"; done  # 期望 10 / 1
+ssh macmini-m5-jiuwen 'cd ~/LLMEval && git fetch --quiet && git pull --ff-only origin main'
+ssh macmini-m5-jiuwen 'cd ~/LLMEval && for f in results/t2i_fixed10/manifest.jsonl results/t2v_fixed1/manifest.jsonl; do echo "$f -> $(awk '"'"'NF{c++} END{print c+0}'"'"' "$f")"; done'
 ```
 
 ## 3. 阶段 2：启动推理服务（R2，须批准）
@@ -98,17 +111,20 @@ ssh macmini-m5-jiuwen 'ls -l ~/Models/Qwen-Image-8bit/'
 
 ### 3.2 生视频（ComfyUI）—— 需手动起服务 + 校验 workflow 模板
 
-ComfyUI 属 AI 不可代装的较重环境，已就绪则直接点服务；`bench_t2v.py --workflow` 的输入必须是
+ComfyUI 环境**已于 2026-12-09 安装并验证**（本次由用户明确授权 AI 代装，详见 §13）；`bench_t2v.py --workflow` 的输入必须是
 **API 格式** workflow（`Save (API Format)` 导出）。仓库已带脚手架模板
 `tools/workflows/wan22_t2v_a14b_gguf_api.json`（节点 id / `class_type` / 权重文件名 / 枚举值**未在目标机验证**），
 上线前必须先在目标机校验一次：
 
 ```bash
 # 1) 启动 ComfyUI（独立目录 + venv，只绑 127.0.0.1）
-ssh macmini-m5-jiuwen 'cd ~/comfyui-bench && nohup ~/comfyui-bench/venv/bin/python main.py --listen 127.0.0.1 --port 8188 > ~/comfyui-bench/comfy.log 2>&1 < /dev/null & echo $! > ~/comfyui-bench/comfy.pid'
+ssh macmini-m5-jiuwen 'cd ~/comfyui-bench && nohup ./venv/bin/python main.py --listen 127.0.0.1 --port 8188 --fast-disk > comfy.log 2>&1 < /dev/null & echo $! > comfy.pid'
+
+# 1b) 节点注册自检（应含 UnetLoaderGGUF / DualCLIPLoaderGGUF / VHS_VideoCombine 等；2026-12-09 实测 1163 节点）
+ssh macmini-m5-jiuwen 'curl -fsS http://127.0.0.1:8188/object_info -o /tmp/objinfo.json && python3 -c "import json; d=json.load(open(\"/tmp/objinfo.json\")); print(len(d)); print(sorted([k for k in d if \"GGUF\" in k])[:8]); print([k for k in d if k.startswith(\"VHS_\")][:5])"'
 
 # 2) 只校验 workflow 模板（不生成视频）：结构 / 占位符 / class_type / 输入类型 / 权重名与 --quant 一致性
-ssh macmini-m5-jiuwen 'cd ~/AA && .venv-314/bin/python tools/bench_t2v.py \
+ssh macmini-m5-jiuwen 'cd ~/LLMEval && ~/AA/.venv-314/bin/python tools/bench_t2v.py \
   --manifest results/t2v_fixed1/manifest.jsonl --out /tmp/t2v_validate \
   --workflow tools/workflows/wan22_t2v_a14b_gguf_api.json --validate-workflow'
 ```
@@ -121,6 +137,8 @@ ssh macmini-m5-jiuwen 'cd ~/AA && .venv-314/bin/python tools/bench_t2v.py \
 > ⚠ 仍需人工确认的口径：`cfg_high/cfg_low`（默认 4.0/3.0）、`shift`（12.0）、`boundary`（0.875）、
 > `sampler/scheduler`（uni_pc/simple）、**`negative_prompt`（默认空，sweep 会告警；建议显式导出官方负向提示词）**。
 > 这些值会逐条写进记录，报告需与实际一致。
+> 启动日志预期会打印 `comfyui-workflow-templates is not installed` 的 ERROR（本次主动跳过，仅影响前端模板库，**API 不受影响**）；其余 ERROR 才需处理。
+> 停服务只用 `kill $(cat ~/comfyui-bench/comfy.pid)`（精确 PID），禁止按名称批量 kill。
 
 ## 4. 阶段 3：启动 powermetrics（用户手动，AI 不代劳）
 
@@ -128,9 +146,11 @@ powermetrics 属提权命令，由**用户**手动启动并指定输出路径；
 
 ```text
 # 生图
-sudo powermetrics -i 1000 --samplers gpu_power,cpu_power -o ~/AA/Qwen-Image/powermetrics_qwen_image.txt
+# 目录需先建好（powermetrics 要早于 sweep 启动）：mkdir -p ~/LLMEval/results/{Qwen-Image,Wan2.2-T2V-A14B}
+# 生图
+sudo powermetrics -i 1000 --samplers gpu_power,cpu_power -o ~/LLMEval/results/Qwen-Image/powermetrics_qwen_image.txt
 # 生视频
-sudo powermetrics -i 1000 --samplers gpu_power,cpu_power -o ~/AA/Wan2.2-T2V-A14B/powermetrics_wan22_t2v.txt
+sudo powermetrics -i 1000 --samplers gpu_power,cpu_power -o ~/LLMEval/results/Wan2.2-T2V-A14B/powermetrics_wan22_t2v.txt
 ```
 
 ## 5. 阶段 4：启动资源竞争 sweep（R2，须批准）
@@ -138,15 +158,18 @@ sudo powermetrics -i 1000 --samplers gpu_power,cpu_power -o ~/AA/Wan2.2-T2V-A14B
 ### 5.1 生图完整 sweep
 
 ```bash
-ssh macmini-m5-jiuwen 'cd ~/AA && MD=$HOME/AA/Qwen-Image && TS=$(date +%Y%m%d_%H%M%S) && \
-nohup bash tools/stress_sweep_t2i.sh > $MD/results/stress_sweep_run_$TS.log 2>&1 & echo $! > $MD/results/stress_sweep_t2i.pid; echo "sweep PID=$(cat $MD/results/stress_sweep_t2i.pid)"'
+ssh macmini-m5-jiuwen 'cd ~/LLMEval && MD=$HOME/LLMEval/results/Qwen-Image && mkdir -p "$MD" && TS=$(date +%Y%m%d_%H%M%S) && \
+CALIBRATION_FILE=$HOME/AA/results/bandwidth_calibration_clean.json \
+nohup bash tools/stress_sweep_t2i.sh > $MD/stress_sweep_run_$TS.log 2>&1 & echo $! > $MD/stress_sweep_t2i.pid; echo "sweep PID=$(cat $MD/stress_sweep_t2i.pid)"'
 ```
 
 ### 5.2 生视频完整 sweep
 
 ```bash
-ssh macmini-m5-jiuwen 'cd ~/AA && MD=$HOME/AA/Wan2.2-T2V-A14B && TS=$(date +%Y%m%d_%H%M%S) && \
-NEGATIVE_PROMPT="<官方负向提示词>" SWEEP_MODE=full nohup bash tools/stress_sweep_t2v.sh > $MD/results/stress_sweep_run_$TS.log 2>&1 & echo $! > $MD/results/stress_sweep_t2v.pid; echo "sweep PID=$(cat $MD/results/stress_sweep_t2v.pid)"'
+ssh macmini-m5-jiuwen 'cd ~/LLMEval && MD=$HOME/LLMEval/results/Wan2.2-T2V-A14B && mkdir -p "$MD" && TS=$(date +%Y%m%d_%H%M%S) && \
+CALIBRATION_FILE=$HOME/AA/results/bandwidth_calibration_clean.json \
+NEGATIVE_PROMPT="<官方负向提示词>" SWEEP_MODE=full \
+nohup bash tools/stress_sweep_t2v.sh > $MD/stress_sweep_run_$TS.log 2>&1 & echo $! > $MD/stress_sweep_t2v.pid; echo "sweep PID=$(cat $MD/stress_sweep_t2v.pid)"'
 
 `stress_sweep_t2v.sh` 开头会做**前置检查**（venv/清单行数/workflow 存在、ComfyUI 可达、无残留
 stressor/monitor/bench 进程、磁盘与 swap 水位、workflow 模板校验），任一硬错误直接 ABORT 不开跑；
@@ -155,6 +178,14 @@ stressor/monitor/bench 进程、磁盘与 swap 水位、workflow 模板校验）
 
 | 变量 | 默认 | 说明 |
 |---|---|---|
+| `REPO` | 脚本所在仓库根（`tools/` 的上一级） | 仓库根，脚本会 `cd` 进去 |
+| `PY` | `<REPO>/.venv-314` → `~/AA/.venv-314` → `python3` | 需能 `import numpy, mlx.core`（preflight 校验） |
+| `MANIFEST` | `<REPO>/results/t2v_fixed1/manifest.jsonl` | 固定 1 题清单 |
+| `WORKFLOW` | `<REPO>/tools/workflows/wan22_t2v_a14b_gguf_api.json` | API 格式模板 |
+| `CALIBRATION_FILE` | `<REPO>/results/bandwidth_calibration_clean.json` | 机器级共享只读资产；缺失即 ABORT，用绝对路径引用旧仓库那份 |
+| `ARTIFACT_ROOT` | `<REPO>/results/<MODEL_NAME>` | 产物根（仓库 `.gitignore` 已忽略 `results/*/`） |
+| `PM_FILE` | `<ARTIFACT_ROOT>/powermetrics_wan22_t2v.txt` | 用户手动启动的 powermetrics 输出 |
+| `MODELS_ROOT` | `~/Models/Wan2.2-T2V-A14B-GGUF` | 权重根（写入 env.json 清单） |
 | `SWEEP_MODE` | `full` | `smoke` = baseline/cpu60/gpu60/bandwidth60 四档 |
 | `WORKFLOW` | `tools/workflows/wan22_t2v_a14b_gguf_api.json` | API 格式模板 |
 | `WARMUP` | `1` | 每档正式计时前的同参数预热条数（不进 workload，保证档位可比） |
@@ -179,8 +210,10 @@ stressor/monitor/bench 进程、磁盘与 swap 水位、workflow 模板校验）
 （不再需要手改脚本末尾）：
 
 ```bash
-ssh macmini-m5-jiuwen 'cd ~/AA && MD=$HOME/AA/Wan2.2-T2V-A14B && TS=$(date +%Y%m%d_%H%M%S) && \
-SWEEP_MODE=smoke NEGATIVE_PROMPT="<官方负向提示词>" nohup bash tools/stress_sweep_t2v.sh > $MD/results/stress_sweep_run_$TS.log 2>&1 & echo $! > $MD/results/stress_sweep_t2v.pid'
+ssh macmini-m5-jiuwen 'cd ~/LLMEval && MD=$HOME/LLMEval/results/Wan2.2-T2V-A14B && mkdir -p "$MD" && TS=$(date +%Y%m%d_%H%M%S) && \
+CALIBRATION_FILE=$HOME/AA/results/bandwidth_calibration_clean.json \
+SWEEP_MODE=smoke NEGATIVE_PROMPT="<官方负向提示词>" \
+nohup bash tools/stress_sweep_t2v.sh > $MD/stress_sweep_run_$TS.log 2>&1 & echo $! > $MD/stress_sweep_t2v.pid'
 ```
 
 注意：每档现在会先跑 `WARMUP=1` 条预热，所以单档墙钟 ≈ 2 条耗时；预热输出在 `<unit>/bench/warmup/`，不进 `workload.jsonl`。
@@ -190,10 +223,12 @@ SWEEP_MODE=smoke NEGATIVE_PROMPT="<官方负向提示词>" nohup bash tools/stre
 ## 6. 阶段 5：验证与进度监控（R0）
 
 ```bash
-ssh macmini-m5-jiuwen 'OUT=$(ls -dt ~/AA/Qwen-Image/results/stress_sweep_t2i_* | head -1); echo $OUT; ls "$OUT"; tail -3 "$OUT/run.log"'
-ssh macmini-m5-jiuwen 'OUT=$(ls -dt ~/AA/Wan2.2-T2V-A14B/results/stress_sweep_t2v_* | head -1); echo $OUT; ls "$OUT"; tail -3 "$OUT/run.log"'
-# 每档 workload 行数（≈ 固定清单题数）
-ssh macmini-m5-jiuwen 'OUT=$(ls -dt ~/AA/Qwen-Image/results/stress_sweep_t2i_* | head -1); wc -l "$OUT"/*/workload.jsonl 2>/dev/null'
+ssh macmini-m5-jiuwen 'OUT=$(ls -dt ~/LLMEval/results/Qwen-Image/stress_sweep_t2i_* | head -1); echo $OUT; ls "$OUT"; tail -3 "$OUT/run.log"'
+ssh macmini-m5-jiuwen 'OUT=$(ls -dt ~/LLMEval/results/Wan2.2-T2V-A14B/stress_sweep_t2v_* | head -1); echo $OUT; ls "$OUT"; tail -5 "$OUT/run.log"'
+# 每档 workload 非空行数（≈ 固定清单题数；预热写在 bench/warmup/ 不计入）
+ssh macmini-m5-jiuwen 'OUT=$(ls -dt ~/LLMEval/results/Wan2.2-T2V-A14B/stress_sweep_t2v_* | head -1); for f in "$OUT"/*/workload.jsonl; do echo "$f -> $(awk '"'"'NF{c++} END{print c+0}'"'"' "$f")"; done'
+# 解析后的路径与口径（run.log 开头 + env.json）
+ssh macmini-m5-jiuwen 'OUT=$(ls -dt ~/LLMEval/results/Wan2.2-T2V-A14B/stress_sweep_t2v_* | head -1); head -8 "$OUT/run.log"; python3 -c "import json,sys;d=json.load(open(sys.argv[1]));print(d[\"calibration_file\"],d[\"workflow\"],d[\"params\"])" "$OUT/env.json"'
 ```
 
 判据：`[unit] ${dim} ${tier} end ... workload=<题数> bench_rc=0`；失败记录显式写入 `workload.jsonl`（`error` 字段非空），不静默丢弃。
@@ -203,8 +238,8 @@ ssh macmini-m5-jiuwen 'OUT=$(ls -dt ~/AA/Qwen-Image/results/stress_sweep_t2i_* |
 **只用记录的 PID 逐个停，禁止按名称批量 kill。** 先停 sweep 父 bash，复查并补停孤儿子进程；ComfyUI 只停本次自己启动的实例；**powermetrics 任何时候都不动**：
 
 ```bash
-ssh macmini-m5-jiuwen 'kill $(cat ~/AA/Qwen-Image/results/stress_sweep_t2i.pid) 2>/dev/null'
-ssh macmini-m5-jiuwen 'kill $(cat ~/AA/Wan2.2-T2V-A14B/results/stress_sweep_t2v.pid) 2>/dev/null'
+ssh macmini-m5-jiuwen 'kill $(cat ~/LLMEval/results/Qwen-Image/stress_sweep_t2i.pid) 2>/dev/null'
+ssh macmini-m5-jiuwen 'kill $(cat ~/LLMEval/results/Wan2.2-T2V-A14B/stress_sweep_t2v.pid) 2>/dev/null'
 # 复查残留子进程（stressor/monitor/bench），按精确 PID 逐个补 kill
 ssh macmini-m5-jiuwen 'pgrep -afil "resource_stressor|monitor_machine|bench_t2i|bench_t2v|stress_sweep"'
 # 停本次自己启动的 ComfyUI（comfy.pid 存在时）
@@ -248,7 +283,9 @@ python3 tools/write_t2i_t2v_report.py \
 4. **baseline 档语义**：`run_dim baseline 0` 无 stressor，是正常表现对照；其余 12 档才有 stressor。
 5. **质量结论口径**：本机性能数据 ≠ 官方质量分数，二者分报告呈现；4/6bit 与 8bit 质量基线分开，不进同一总分。
 6. **量化口径**：生视频质量基调价 Q4_K_M，Q8_0 只在冒烟确认内存可行后启用；Lightning 4 步 LoRA 只进性能对照，不进质量基线。
-7. **固定清单 / 校准曲线只读**：`t2i_fixed10`、`t2v_fixed1`、`bandwidth_calibration_clean.json` 是共享输入，勿覆盖。
+7. **固定清单 / 校准曲线只读**：`t2i_fixed10`、`t2v_fixed1`、`bandwidth_calibration_clean.json` 是共享输入，勿覆盖；
+   校准曲线用 `CALIBRATION_FILE` **绝对路径只读引用**（jiuwen 上在 `~/AA/results/`），不要复制进新仓库覆盖。
+   清单末尾可能没有换行 → `wc -l` 会算成 0，统计一律用 `awk 'NF{c++} END{print c+0}'`。
 8. **同题配对**：跨 13 档必须同 prompt_id + seed + 分辨率 + 步数/帧数；ComfyUI workflow JSON 与 mflux 参数全量存档进 results。
 9. **本轮已补（生视频）**：①`--workflow` 已接入 sweep，并带脚手架模板 + `--validate-workflow` 校验；
 ②每档同参数预热（`--warmup`），正式记录为热态耗时，冷加载体现在 `warmup_e2e_s`/`cold_minus_warm_s`；
@@ -260,17 +297,26 @@ python3 tools/write_t2i_t2v_report.py \
 ②跨档 `output_sha256` 一致性校验（判断竞争是否影响画面，决定质量判分范围）；③OCR/VLM/VBench 判分脚本未实现；
 ④ComfyUI 进程级峰值 RSS、swap/thermal 峰值、GPU 采样器（`gpu_stat_sampler.sh`）未接入 t2v sweep；
 ⑤报告脚本未做档位完整性校验/失败标红/峰值列；⑥bench_t2i mflux 入口适配仍为占位；⑦模板的 `class_type`、
+11. **环境与权重留档（2026-12-09 新增）**：ComfyUI `f45d1ff5` / ComfyUI-GGUF `6ea2651e` / VideoHelperSuite `775ae69`、
+   Python 3.14.8 + torch 2.15.0（MPS）、`requirements-lock.txt`（pip freeze）见 `~/comfyui-bench/INSTALL_NOTES.md`；
+   权重 revision 与 sha256 见 §13 与 `~/Models/Wan2.2-T2V-A14B-GGUF/sha256_results.tsv`。
+   镜像/代理：ComfyUI 与节点经 `gh-proxy.com` 克隆、权重经 ModelScope 下载（sha256 与 HF 逐个核对一致）——属供应链风险，需评审知情。
+   Python 3.14 未被 ComfyUI 上游验证，冒烟需重点观察；`comfyui-workflow-templates` 未装属预期。
+   **远端脚本版本**：`~/LLMEval` 当前是已提交旧版（硬编码 `~/AA`），本地路径可配化改动未提交 → 跑前必须先冻结提交或显式设 `REPO`/`MANIFEST`/`CALIBRATION_FILE`/`ARTIFACT_ROOT`。
 权重文件名与官方采样口径（cfg/shift/boundary/negative_prompt）**必须远端核对后才能正式跑**。
 
 ## 11. 结果落点
 
 | 数据 | 生图路径 | 生视频路径 |
 |---|---|---|
-| sweep 结果 | `~/AA/Qwen-Image/results/stress_sweep_t2i_<TS>/` | `~/AA/Wan2.2-T2V-A14B/results/stress_sweep_t2v_<TS>/` |
-| 每档子目录 | `…/${dim}_${tier}/`（`bench/` + `monitor/` + `stressor_status.jsonl` + `workload.jsonl`） | 同左 |
-| 启动器日志/PID | `~/AA/Qwen-Image/results/stress_sweep_run_<TS>.log` | `~/AA/Wan2.2-T2V-A14B/results/stress_sweep_run_<TS>.log` |
-| 固定清单（只读） | `~/AA/results/t2i_fixed10/manifest.jsonl` | `~/AA/results/t2v_fixed1/manifest.jsonl` |
-| 校准曲线（只读） | `~/AA/results/bandwidth_calibration_clean.json` | 同左 |
+| sweep 结果 | `<ARTIFACT_ROOT>/stress_sweep_t2i_<TS>/`（默认 `~/LLMEval/results/Qwen-Image/…`） | `<ARTIFACT_ROOT>/stress_sweep_t2v_<TS>/`（默认 `~/LLMEval/results/Wan2.2-T2V-A14B/…`） |
+| 每档子目录 | `…/${dim}_${tier}/`（`bench/` + `bench/warmup/` + `monitor/` + `stressor_status.jsonl` + `workload.jsonl` + `sysmem_before/after.txt`） | 同左 |
+| 启动器日志/PID | `<ARTIFACT_ROOT>/stress_sweep_run_<TS>.log` + `stress_sweep_t2i.pid` | `<ARTIFACT_ROOT>/stress_sweep_run_<TS>.log` + `stress_sweep_t2v.pid` |
+| 环境/口径快照 | `<sweep 根>/env.json`（机器、GPU 核、git HEAD、ComfyUI 版本、权重清单、workflow/清单/校准曲线 sha256、参数） | 同左 |
+| 固定清单（只读） | `<REPO>/results/t2i_fixed10/manifest.jsonl` | `<REPO>/results/t2v_fixed1/manifest.jsonl` |
+| 校准曲线（只读） | `CALIBRATION_FILE`（jiuwen：`~/AA/results/bandwidth_calibration_clean.json`） | 同左 |
+| ComfyUI 环境（只读留档） | `~/comfyui-bench/{INSTALL_NOTES.md,requirements-lock.txt,comfy.log}` | 同左 |
+| 权重（只读） | `~/Models/Wan2.2-T2V-A14B-GGUF/{HighNoise,LowNoise,text_encoders,vae}/` + `sha256_results.tsv` | 同左 |
 
 本地报告产物（`docs/`，由 §8 生成）：
 - 生图：`docs/Qwen-Image-<TS>-stress-sweep_评测总结报告.html` + 同名 `.json`
@@ -281,5 +327,61 @@ python3 tools/write_t2i_t2v_report.py \
 以阶段 0 第一条 `pgrep` 实际结果为准；无运行实例时本节留空。
 
 | 组件 | PID | 产物 |
+| 权重下载（`download_weights_v4.sh`） | 80940 | `~/Models/Wan2.2-T2V-A14B-GGUF/download_v4.log`（16:44：3.62/26.29 GB） |
+| ComfyUI 服务 | —（未运行） | 8188 未监听；验证日志 `~/comfyui-bench/comfy.log` |
+| splash（文本线，非本次任务） | 8213 / 8228 | 18082；起 ComfyUI / 冒烟前需确认内存已释放或由用户决定停用 |
 |---|---|---|
 | （待阶段 0 核对） | — | — |
+## 13. 环境与权重记录（2026-12-09）
+
+### 13.1 ComfyUI 与自定义节点（已装并验证）
+
+| 项 | 值 |
+|---|---|
+| 目录 / venv | `~/comfyui-bench`（ComfyUI 仓库根）+ `~/comfyui-bench/venv`（Python 3.14.8） |
+| ComfyUI | `f45d1ff5174be3a5afe6fa5e4921434438075069`（master，`--depth 1`，经 `gh-proxy.com`） |
+| ComfyUI-GGUF | `6ea2651e7df66d7585f6ffee804b20e92fb38b8a`（gguf 0.19.0、protobuf 7.36.2） |
+| VideoHelperSuite | `775ae691ecbab6a6d09a2c186f95d130cf8a10d3`（opencv-python 5.1.0.95、imageio-ffmpeg 0.8.2） |
+| torch | 2.15.0（`mps built=True, available=True`） |
+| 依赖安装 | 主体走 pip 全局清华镜像（`--only-binary=:all:`）；`comfy-kitchen==0.2.43` 单包走真 PyPI（镜像未同步当天版本）；**跳过 `comfyui-workflow-templates`**（约 350MB 媒体子包 + 镜像缺子包，仅影响前端模板库） |
+| ffmpeg | 系统无；`imageio-ffmpeg` 自带 `ffmpeg-macos-aarch64-v9.0` |
+| 启动验证 | 约 20s 就绪；`/object_info` 1163 节点，含 `UnetLoaderGGUF` / `DualCLIPLoaderGGUF` / `CLIPLoaderGGUF` / `VAELoader` / `VHS_VideoCombine` / `KSampler` / `ModelSamplingSD3` / `EmptyHunyuanLatentVideo`（GGUF 6 个、VHS 40 个）；验证后已停 |
+| 留档 | `INSTALL_NOTES.md`、`requirements-lock.txt`（pip freeze 78 行）、`comfy.log` |
+| workflow 模板 | 已按目标机修正并 `--validate-workflow` 通过：`CLIPLoader`(type=wan)+`umt5_xxl_fp8...safetensors`；`KSamplerAdvanced`；`add_noise`/`return_with_leftover_noise` 用 `enable`/`disable`；去 `trim_to_audio`/`crf` |
+| 模型目录映射 | `~/comfyui-bench/models/{diffusion_models,text_encoders,vae}` 符号链接到 `~/Models/...`（不复制 26GB） |
+| 启动建议 | **加 `--fast-disk`**：A/B 实测 Δswap 40.7GB→4.9GB、available 1.8→10.2GiB、e2e 1285→1201s |
+
+### 13.2 权重（已完成，4/4 sha256 OK）
+
+`~/Models/Wan2.2-T2V-A14B-GGUF/{HighNoise,LowNoise,text_encoders,vae}/`
+
+| 文件 | repo @ revision | 大小 | sha256 | 状态 |
+|---|---|---:|---|---|
+| `HighNoise/Wan2.2-T2V-A14B-HighNoise-Q4_K_M.gguf` | QuantStack/Wan2.2-T2V-A14B-GGUF @ `73eafba5` | 9.65 GB | `e0c490c6e316fd91ff52034e4ca66b825717e33ff11624585c0ccfcb5d410c59` | ✅ 完成 |
+| `LowNoise/Wan2.2-T2V-A14B-LowNoise-Q4_K_M.gguf` | 同上 | 9.65 GB | `091a5bae02e14aa016bc9b10a7892efda4c629346b81c5dcebbe30ea2ac8923a` | ✅ 完成 |
+| `text_encoders/umt5_xxl_fp8_e4m3fn_scaled.safetensors` | Comfy-Org/Wan_2.1_ComfyUI_repackaged @ `d6258323` | 6.74 GB | `c3355d30191f1f066b26d93fba017ae9809dce6c627dda5f6a66eaa651204f68` | ✅ 完成 |
+| `vae/wan_2.1_vae.safetensors` | 同上 | 0.25 GB | `2fc39d31359a4b0a64f55876d8ff7fa8d780956ae2cb13463b0223e15148976b` | **已完成** |
+
+- 源：ModelScope（与 HF 的 sha256 逐个核对一致）；`download_weights_v4.sh` 已跑完（2026-12-09 17:59），`sha256_results.tsv` 四行全 `OK`；可续传、不删文件。
+- 测速：hf-mirror 1.6 → 0.39 MB/s；ModelScope 0.9–1.4 MB/s/路；v4 三路合计 ≈3 MB/s；全程约 1h38m。
+- 未下 Q8_0（15.40 GB × 2；sha256：高噪 `e15fecd4…`、低噪 `71574f62…`）。
+
+### 13.3 网络实测
+
+| 目标 | 本机 | jiuwen |
+|---|---|---|
+| `huggingface.co` | ❌ | ⚠️ 偶发 reset |
+| `hf-mirror.com` | ❌ | ✅ 会降速 |
+| `modelscope.cn` | — | ✅ 最稳（sha256 与 HF 一致） |
+| `pypi.org` | ❌ | ✅ 慢；pip 全局为清华镜像 |
+| `github.com` | ❌ | ❌ 不可达 |
+| `gh-proxy.com` / `codeload.github.com` | — | ✅ |
+
+### 13.4 待办（2026-12-10 更新）
+
+1. ~~权重下完 + 4 项 sha256 校验~~ ✅；~~workflow 模板校验~~ ✅；~~splash 处理~~ ✅（18082 已释放）；
+2. ~~81 帧内存探针~~（已测，12-10）：`--fast-disk` 下未 OOM、swap 稳定，但首步 596.6s/步 → 40 步正式档 ≈7h/条 → **81 帧不可行，正式口径 33 帧**；
+3. 两段/三段式内存拆分（SaveLatent/LoadLatent + `/free`，设计见评审方案 §12.6，待实现）；
+4. 生图侧 `~/mflux-bench-venv` + Qwen-Image 8bit 权重 + `bench_t2i.py` mflux 入口；
+5. 冻结并提交脚本改动（远端 `~/LLMEval` 仍是旧版）+ workflow 模板修正；
+6. 修复 `bench_t2v.py` 枚举输入布尔值漏检。

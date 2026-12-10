@@ -9,8 +9,11 @@
 #
 # 前置条件：
 #   1) ~/mflux-bench-venv 就绪（mflux 独立环境，不污染文本 ~/mlx-bench-venv）
-#   2) 固定生图 10 题清单 ~/AA/results/t2i_fixed10/manifest.jsonl（seed 内联，同题配对）
-#   3) powermetrics 由用户手动启动并 -o 指向 $PM_FILE（AI 不代启）
+#   2) 固定生图 10 题清单 <REPO>/results/t2i_fixed10/manifest.jsonl（seed 内联，同题配对）
+#   3) 带宽校准曲线 ${CALIBRATION_FILE}（机器级共享只读资产；新仓库可能没有，用绝对路径引用，勿复制覆盖）
+#   4) powermetrics 由用户手动启动并 -o 指向 ${PM_FILE}（AI 不代启）
+#
+# 路径可用环境变量覆盖：REPO / PY / MANIFEST / CALIBRATION_FILE / ARTIFACT_ROOT / PM_FILE
 #
 # 题目口径：13 档均使用固定 10 题；每档 10 张（1024×1024、30 步、8bit、batch=1）。
 # 每档：起单维度 stressor → 起 monitor + bench(harness 单并发跑 10 题) → bench 跑完退出 → 停 stressor/monitor。
@@ -27,15 +30,32 @@
 #   run_dim bandwidth 60
 set -u
 
-MODEL_NAME="Qwen-Image"
-MD="$HOME/AA/$MODEL_NAME"
-OUT="$MD/results/stress_sweep_t2i_$(date +%Y%m%d_%H%M%S)"
+# 仓库根：默认取本脚本所在仓库（tools/ 的上一级）
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO="${REPO:-$(cd "$SCRIPT_DIR/.." && pwd)}"
+cd "$REPO" || { echo "[sweep] ERROR: 无法进入仓库根: $REPO" >&2; exit 1; }
+
+MODEL_NAME="${MODEL_NAME:-Qwen-Image}"
+ARTIFACT_ROOT="${ARTIFACT_ROOT:-$REPO/results/$MODEL_NAME}"
+MD="$ARTIFACT_ROOT"
+OUT="$MD/stress_sweep_t2i_$(date +%Y%m%d_%H%M%S)"
 RUN_ID="$(basename "$OUT")-$$"
-mkdir -p "$OUT"
-PY="$HOME/mflux-bench-venv/bin/python"
-MANIFEST="$HOME/AA/results/t2i_fixed10/manifest.jsonl"
+mkdir -p "$OUT" || { echo "[sweep] ERROR: 无法创建产物目录: $OUT" >&2; exit 1; }
+PY="${PY:-$HOME/mflux-bench-venv/bin/python}"
+case "$PY" in
+  */*) : ;;
+  *) _py_resolved="$(command -v "$PY" 2>/dev/null || true)"; [ -n "$_py_resolved" ] && PY="$_py_resolved" ;;
+esac
+MANIFEST="${MANIFEST:-$REPO/results/t2i_fixed10/manifest.jsonl}"
+CALIBRATION_FILE="${CALIBRATION_FILE:-$REPO/results/bandwidth_calibration_clean.json}"
+PM_FILE="${PM_FILE:-$MD/powermetrics_qwen_image.txt}"
 [ -f "$MANIFEST" ] || { echo "[sweep] ERROR: 生图清单不存在: $MANIFEST" >&2; exit 1; }
-PM_FILE="$MD/powermetrics_qwen_image.txt"
+[ -x "$PY" ] || { echo "[sweep] ERROR: python 不存在或不可执行: ${PY}（可用 PY=... 覆盖）" >&2; exit 1; }
+if [ ! -f "$CALIBRATION_FILE" ]; then
+  echo "[sweep] ERROR: 带宽校准曲线不存在: $CALIBRATION_FILE" >&2
+  echo "[sweep] HINT: 机器级共享资产可能只在旧仓库，例如 CALIBRATION_FILE=\"$HOME/AA/results/bandwidth_calibration_clean.json\"（只读引用，勿复制覆盖）" >&2
+  exit 1
+fi
 
 # 生图口径（8bit 质量基线）
 QUANT="8bit"
@@ -67,7 +87,7 @@ run_dim() {
         bandwidth)
           "$PY" tools/resource_stressor.py --kind bandwidth --target "$tier" \
             --bandwidth-mode mixed \
-            --theoretical-bandwidth-gb-s 273 --calibration-file results/bandwidth_calibration_clean.json \
+            --theoretical-bandwidth-gb-s 273 --calibration-file "$CALIBRATION_FILE" \
             --duration 0 --status-file "$unit/stressor_status.jsonl" > "$unit/stressor.log" 2>&1 &
           stressor_pid=$! ;;
       esac

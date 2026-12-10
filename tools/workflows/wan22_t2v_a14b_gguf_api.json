@@ -12,9 +12,9 @@
     }
   },
   "3": {
-    "class_type": "CLIPLoaderGGUF",
+    "class_type": "CLIPLoader",
     "inputs": {
-      "clip_name": "umt5-xxl-encoder-Q8_0.gguf",
+      "clip_name": "umt5_xxl_fp8_e4m3fn_scaled.safetensors",
       "type": "wan"
     }
   },
@@ -74,18 +74,18 @@
     }
   },
   "8": {
-    "class_type": "KSampler",
+    "class_type": "KSamplerAdvanced",
     "inputs": {
-      "seed": "{seed}",
-      "steps": "{steps}",
-      "cfg": "{cfg_high}",
-      "sampler_name": "{sampler}",
-      "scheduler": "{scheduler}",
-      "denoise": 1.0,
       "model": [
         "12",
         0
       ],
+      "add_noise": "enable",
+      "noise_seed": "{seed}",
+      "steps": "{steps}",
+      "cfg": "{cfg_high}",
+      "sampler_name": "{sampler}",
+      "scheduler": "{scheduler}",
       "positive": [
         "5",
         0
@@ -98,22 +98,24 @@
         "7",
         0
       ],
-      "end_at_step": "{high_end_step}"
+      "start_at_step": 0,
+      "end_at_step": "{high_end_step}",
+      "return_with_leftover_noise": "enable"
     }
   },
   "9": {
-    "class_type": "KSampler",
+    "class_type": "KSamplerAdvanced",
     "inputs": {
-      "seed": "{seed}",
-      "steps": "{steps}",
-      "cfg": "{cfg_low}",
-      "sampler_name": "{sampler}",
-      "scheduler": "{scheduler}",
-      "denoise": 1.0,
       "model": [
         "13",
         0
       ],
+      "add_noise": "disable",
+      "noise_seed": "{seed}",
+      "steps": "{steps}",
+      "cfg": "{cfg_low}",
+      "sampler_name": "{sampler}",
+      "scheduler": "{scheduler}",
       "positive": [
         "5",
         0
@@ -126,7 +128,9 @@
         "8",
         0
       ],
-      "start_at_step": "{low_start_step}"
+      "start_at_step": "{low_start_step}",
+      "end_at_step": "{steps}",
+      "return_with_leftover_noise": "disable"
     }
   },
   "10": {
@@ -151,8 +155,6 @@
       "format": "video/h264-mp4",
       "save_output": true,
       "pingpong": false,
-      "trim_to_audio": false,
-      "crf": 19,
       "images": [
         "10",
         0

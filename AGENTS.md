@@ -1,7 +1,7 @@
 # AGENTS.md — LLMEval 跨会话记忆
 
 > 本文件是 LLMEval 在 `/Users/augustus/Desktop/LLMEval` 工作的长期上下文入口。新会话先读这里，再按需读 `docs/` 下的 SOP 与方案。
-> 最后核对：2026-12-08（Asia/Shanghai）。状态会变化，涉及远端机器、模型服务、未提交文件时先重新核实。
+> 最后核对：2026-12-09（Asia/Shanghai）。状态会变化，涉及远端机器、模型服务、未提交文件时先重新核实。生图/生视频线的最新环境见 §4.1，执行进展见 `docs/生图生视频_资源竞争评测_评审方案.md`（v1.1）。
 
 ## 1. 仓库与用户约定
 
@@ -69,6 +69,8 @@
 | `macmini` | 192.168.3.13 | synco | M5 Pro，20 核 GPU，64GB（18 核 CPU） | `~/AA` |
 | `macmini-m4-admin` | 192.168.3.7 | admin | M4 Pro，14 CPU（10P+4E），20 核 GPU，64GB | `/Users/admin/AA` |
 
+> 2026-12-09 更新（jiuwen）：生图/生视频线使用新仓库 `~/LLMEval`（HEAD `6dc13ab`），文本线仍在 `~/AA`（`0301e2f`）；带宽校准曲线只存在于 `~/AA/results/bandwidth_calibration_clean.json`，用 `CALIBRATION_FILE` 绝对路径只读引用（勿复制覆盖）。
+
 当前模型/服务口径：
 
 | 模型 | 推理服务 | 端口 | 目标模型名 |
@@ -82,6 +84,20 @@
 - 远端 Python：`~/AA/.venv-314/bin/python`。
 - `sudo powermetrics` 属于提权命令，需要用户启动或明确授权；脚本只读取已授权的 powermetrics 文件。
 - 正式评测必须记录模型路径/版本、量化格式、文件大小、引擎版本、上下文/KV cache、并发、预热、采样参数、峰值内存与 swap。
+
+### 4.1 生图 / 生视频环境（2026-12-09 实测，jiuwen）
+
+| 项 | 状态 |
+|---|---|
+| ComfyUI（生视频） | **已装**：`~/comfyui-bench`（仓库根）+ `venv`（Python 3.14.8 + torch 2.15.0，MPS 可用）；commit `f45d1ff5`；留档 `INSTALL_NOTES.md` / `requirements-lock.txt`；启动 `cd ~/comfyui-bench && ./venv/bin/python main.py --listen 127.0.0.1 --port 8188 --fast-disk`（约 20s 就绪；**视频线统一加 `--fast-disk`**）；停服务只用 `comfy.pid` 精确 PID |
+| 自定义节点 | ComfyUI-GGUF `6ea2651e`（gguf 0.19.0）、ComfyUI-VideoHelperSuite `775ae69`（opencv-python 5.1.0.95、imageio-ffmpeg 0.8.2，自带 ffmpeg 二进制）；`/object_info` 实测 1163 节点 |
+| ComfyUI 服务 | 未常驻；启动 `cd ~/comfyui-bench && ./venv/bin/python main.py --listen 127.0.0.1 --port 8188`（约 20s 就绪）；停服务只用 `comfy.pid` 精确 PID |
+| Wan2.2 权重 | **已完成（4/4 sha256 OK）**：`~/Models/Wan2.2-T2V-A14B-GGUF/{HighNoise,LowNoise,text_encoders,vae}/`（Q4_K_M 双专家 9.65GB×2 + umt5_xxl_fp8 6.74GB + wan_2.1_vae 0.25GB ≈ 26.29GB）；revision / sha256 见 SOP §13 与 `sha256_results.tsv`；ComfyUI `models/` 用**符号链接**引用（不复制） |
+| 生图环境 | **未装**：`~/mflux-bench-venv` 与 `~/Models/Qwen-Image-8bit/` 均不存在；`tools/bench_t2i.py` 的 mflux 入口仍是占位 |
+| 已知偏差 | `comfyui-workflow-templates` 未装（启动打印 ERROR，仅前端模板库）；Python 3.14 未被 ComfyUI 上游验证；远端 `~/LLMEval` 脚本为已提交旧版（本地路径可配化改动未提交）；workflow 模板已按目标机修正（CLIPLoader/KSamplerAdvanced/enable-disable） |
+| 内存红线（实测） | 33帧×10步：默认 Δswap +40.7GB / available 最低 1.8GiB；`--fast-disk` Δswap +4.9GB / available 最低 10.2GiB。81帧×10步 `--fast-disk` 未 OOM 但 **596.6s/步**（40步≈7h/条）→ **81帧不可用，正式口径 33帧**。若后续仍要降内存，走两段/三段式（SaveLatent/LoadLatent + `/free`，见评审方案 §12.6） |
+| 网络约束 | 本机无外网；jiuwen 上 HF 直连不稳、hf-mirror 会降速、**ModelScope 最稳且同文件 sha256 与 HF 一致**；GitHub 直连不可达（`gh-proxy.com` / `codeload.github.com` 可用）；pip 全局为清华镜像（滞后最新包，缺包时单包走真 PyPI） |
+
 
 ## 5. 常用命令
 

@@ -101,6 +101,8 @@ def main(argv=None) -> int:
     ap.add_argument("--comfyui-url", default="http://127.0.0.1:8188")
     ap.add_argument("--models-root", default=None)
     ap.add_argument("--powermetrics-file", default=None)
+    ap.add_argument("--calibration-file", default=None,
+                    help="带宽校准曲线（机器级共享只读资产），记录路径+sha256")
     ap.add_argument("--hash-weights", action="store_true", help="对权重文件算 sha256（慢，10GB 级）")
     ap.add_argument("--params-json", default=None, help="sweep 口径参数 JSON 字符串")
     args = ap.parse_args(argv)
@@ -131,6 +133,7 @@ def main(argv=None) -> int:
         "workflow": _file_facts(args.workflow, with_sha=True) if args.workflow else None,
         "manifest": _file_facts(args.manifest, with_sha=True) if args.manifest else None,
         "powermetrics_file": _file_facts(args.powermetrics_file) if args.powermetrics_file else None,
+        "calibration_file": _file_facts(args.calibration_file, with_sha=True) if args.calibration_file else None,
         "weights": _weights(args.models_root, args.hash_weights) if args.models_root else [],
         "params": params,
     }

@@ -4,6 +4,14 @@
 > 撰写日期：2026-12-07（Asia/Shanghai）
 > 状态：设计方案，待用户确认后执行；所有安装/下载/起服务均为 R2，需逐项批准
 > 关联文档：`docs/MLX_文本与生图模型运行时规划.md`（2026-11-23，已规划 mflux 生图路线，本文在其基础上补齐视频路线与完整评测设计）
+>
+> **后续更新（2026-12-09）**：本文是 12-07 设计稿；落地口径与执行进展以 `docs/生图生视频_资源竞争评测_评审方案.md`（v1.1）与 `docs/生图生视频_资源竞争评测_操作SOP.md`（§13）为准。已变化的关键点：
+> 1. 框架组合按 **A（mflux + ComfyUI-GGUF）** 推进：ComfyUI `f45d1ff5` + ComfyUI-GGUF `6ea2651e` + VideoHelperSuite `775ae69` 已装并验证（`/object_info` 1163 节点）；mflux 侧尚未开始。
+> 2. 视频量化定为 **Q4_K_M**：双专家 9.65GB×2 + UMT5-XXL fp8 6.74GB + Wan2.1 VAE 0.25GB ≈ 26.29GB，下载中；Q8_0 未下。
+> 3. 网络现实与设计假设不同：HF 直连不稳、hf-mirror 会降速、**ModelScope 最稳且同文件 sha256 与 HF 一致**；GitHub 直连不可达（走 `gh-proxy.com` / `codeload.github.com`）；pip 全局为清华镜像（滞后最新包）。
+> 4. ComfyUI 装在 **Python 3.14.8 + torch 2.15.0**（MPS 可用），上游未验证 3.14；`comfyui-workflow-templates` 主动跳过（仅影响前端模板库）。
+> 5. 系统无 ffmpeg，由 `imageio-ffmpeg` 自带二进制满足 `VHS_VideoCombine`（无需 brew 装 ffmpeg）。
+> 6. §4.3 的耗时 / 内存数字仍是**量级预估**，冒烟实测后才会替换；§8 待确认项中「框架组合」「视频量化」已有结论，「是否采 powermetrics」「裁判模型」仍待定。
 
 ---
 

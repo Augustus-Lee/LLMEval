@@ -8,10 +8,14 @@
 #   权重：~/Models/Wan2.2-T2V-A14B-GGUF/（Q4_K_M 为主，Q8_0 视冒烟内存定）+ T5 + VAE
 #
 # 前置条件：
-#   1) ComfyUI 已就绪并监听 127.0.0.1:$PORT（独立 ~/comfyui-bench 目录 + venv）
-#   2) workflow 模板（API 格式）就位：$WORKFLOW，默认 tools/workflows/wan22_t2v_a14b_gguf_api.json
-#   3) 固定生视频 1 题清单 ~/AA/results/t2v_fixed1/manifest.jsonl（seed 内联，同题配对）
-#   4) powermetrics 由用户手动启动并 -o 指向 $PM_FILE（AI 不代启）
+#   1) ComfyUI 已就绪并监听 127.0.0.1:${PORT}（独立 ~/comfyui-bench 目录 + venv）
+#   2) workflow 模板（API 格式）就位：${WORKFLOW}，默认 <REPO>/tools/workflows/wan22_t2v_a14b_gguf_api.json
+#   3) 固定生视频 1 题清单 <REPO>/results/t2v_fixed1/manifest.jsonl（seed 内联，同题配对）
+#   4) 带宽校准曲线 ${CALIBRATION_FILE}（机器级共享只读资产；新仓库可能没有，用绝对路径引用，勿复制覆盖）
+#   5) powermetrics 由用户手动启动并 -o 指向 ${PM_FILE}（AI 不代启）
+#
+# 路径全部可用环境变量覆盖（REPO / PY / MANIFEST / WORKFLOW / CALIBRATION_FILE /
+# ARTIFACT_ROOT / PM_FILE / MODELS_ROOT），脚本不再硬编码 ~/AA。
 #
 # 题目口径：13 档均使用固定 1 题；每档 1 条（480p×81 帧×16fps×40 步、Q4_K_M、batch=1）。
 # 每档：前置检查 → 起单维度 stressor → 起 monitor + bench → bench 跑完退出 → 停 stressor/monitor
@@ -29,18 +33,39 @@
 #   其余可调项见下方「可调参数」，均可用环境变量覆盖。
 set -uo pipefail
 
-MODEL_NAME="Wan2.2-T2V-A14B"
-MD="$HOME/AA/$MODEL_NAME"
-cd "$HOME/AA" || { echo "[sweep] ERROR: 无法进入 ~/AA" >&2; exit 1; }
-OUT="$MD/results/stress_sweep_t2v_$(date +%Y%m%d_%H%M%S)"
-mkdir -p "$OUT"
-# stressor/monitor/bench 用项目 venv（需 numpy+MLX；bench_t2v.py 只需标准库 HTTP）
-PY="$HOME/AA/.venv-314/bin/python"
-MANIFEST="$HOME/AA/results/t2v_fixed1/manifest.jsonl"
-PM_FILE="$MD/powermetrics_wan22_t2v.txt"
+# ---------------- 路径解析（全部可用环境变量覆盖）----------------
+# 仓库根：默认取本脚本所在仓库（tools/ 的上一级），避免硬编码到别的仓库
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO="${REPO:-$(cd "$SCRIPT_DIR/.." && pwd)}"
+cd "$REPO" || { echo "[sweep] ERROR: 无法进入仓库根: $REPO" >&2; exit 1; }
+
+MODEL_NAME="${MODEL_NAME:-Wan2.2-T2V-A14B}"
+# 产物根：默认 <REPO>/results/<MODEL_NAME>（仓库 .gitignore 已忽略 results/*/）
+ARTIFACT_ROOT="${ARTIFACT_ROOT:-$REPO/results/$MODEL_NAME}"
+MD="$ARTIFACT_ROOT"
+OUT="$MD/stress_sweep_t2v_$(date +%Y%m%d_%H%M%S)"
+mkdir -p "$OUT" || { echo "[sweep] ERROR: 无法创建产物目录: $OUT" >&2; exit 1; }
+
+# stressor/monitor 需 numpy+MLX；bench_t2v.py 只需标准库 HTTP。
+# 优先本仓库 venv，其次借用 ~/AA/.venv-314（已验证含 numpy 2.x + mlx）
+if [ -z "${PY:-}" ]; then
+  for cand in "$REPO/.venv-314/bin/python" "$HOME/AA/.venv-314/bin/python" "$HOME/LLMEval/.venv-314/bin/python"; do
+    if [ -x "$cand" ]; then PY="$cand"; break; fi
+  done
+fi
+PY="${PY:-python3}"
+case "$PY" in
+  */*) : ;;
+  *) _py_resolved="$(command -v "$PY" 2>/dev/null || true)"; [ -n "$_py_resolved" ] && PY="$_py_resolved" ;;
+esac
+
+MANIFEST="${MANIFEST:-$REPO/results/t2v_fixed1/manifest.jsonl}"
+# 带宽校准曲线：机器级共享只读资产，新仓库可能没有 → 用绝对路径引用，不要复制覆盖
+CALIBRATION_FILE="${CALIBRATION_FILE:-$REPO/results/bandwidth_calibration_clean.json}"
+PM_FILE="${PM_FILE:-$MD/powermetrics_wan22_t2v.txt}"
 
 # ---------------- 可调参数（环境变量覆盖）----------------
-WORKFLOW="${WORKFLOW:-$HOME/AA/tools/workflows/wan22_t2v_a14b_gguf_api.json}"
+WORKFLOW="${WORKFLOW:-$REPO/tools/workflows/wan22_t2v_a14b_gguf_api.json}"
 SWEEP_MODE="${SWEEP_MODE:-full}"
 QUANT="${QUANT:-Q4_K_M}"
 RESOLUTION="${RESOLUTION:-480p}"
@@ -72,24 +97,53 @@ COMFYUI_URL="${COMFYUI_URL:-http://127.0.0.1:${PORT}}"
 log() { echo "$*" | tee -a "$OUT/run.log"; }
 
 log "[sweep] out=$OUT start=$(date +%H:%M:%S) mode=题数驱动 sweep_mode=$SWEEP_MODE model=$MODEL_NAME runtime=comfyui-gguf"
+log "[sweep] repo=$REPO"
+log "[sweep] py=$PY"
+log "[sweep] manifest=$MANIFEST"
+log "[sweep] workflow=$WORKFLOW"
+log "[sweep] calibration=$CALIBRATION_FILE"
+log "[sweep] artifact_root=$MD"
+log "[sweep] powermetrics=$PM_FILE"
 
 # ---------------- 前置检查（不通过就不开跑）----------------
 preflight() {
   local fail=0
-  [ -x "$PY" ] || { echo "[preflight] ERROR: 项目 venv python 不存在: $PY" >&2; fail=1; }
+  [ -x "$PY" ] || { echo "[preflight] ERROR: python 不存在或不可执行: ${PY}（可用 PY=... 覆盖）" >&2; fail=1; }
+  if [ -x "$PY" ]; then
+    "$PY" -c "import numpy, mlx.core" 2>/dev/null || \
+      { echo "[preflight] ERROR: $PY 缺 numpy/mlx（stressor 需要）；换含依赖的 venv 或设 PY=..." >&2; fail=1; }
+  fi
   [ -f "$MANIFEST" ] || { echo "[preflight] ERROR: 清单不存在: $MANIFEST" >&2; fail=1; }
   [ -f "$WORKFLOW" ] || { echo "[preflight] ERROR: workflow 模板不存在: $WORKFLOW" >&2; fail=1; }
-  [ -f "tools/bench_t2v.py" ] || { echo "[preflight] ERROR: tools/bench_t2v.py 缺失" >&2; fail=1; }
-  [ -f "results/bandwidth_calibration_clean.json" ] || \
-    echo "[preflight] WARN: 带宽校准曲线缺失，bandwidth 档无法反推目标" >&2
-
-  if [ -f "$MANIFEST" ]; then
-    local n; n=$(wc -l < "$MANIFEST" | tr -d ' ')
-    [ "$n" = "$EXPECT_N" ] || { echo "[preflight] ERROR: 清单行数 $n != 期望 $EXPECT_N" >&2; fail=1; }
+  for f in tools/bench_t2v.py tools/monitor_machine.py tools/resource_stressor.py tools/snapshot_t2v_env.py; do
+    [ -f "$REPO/$f" ] || { echo "[preflight] ERROR: 仓库缺 ${f}（REPO=${REPO}）" >&2; fail=1; }
+  done
+  if [ ! -f "$CALIBRATION_FILE" ]; then
+    echo "[preflight] ERROR: 带宽校准曲线不存在: $CALIBRATION_FILE" >&2
+    echo "[preflight] HINT: 机器级共享资产可能只在旧仓库，例如 CALIBRATION_FILE=\"$HOME/AA/results/bandwidth_calibration_clean.json\"（只读引用，勿复制覆盖）" >&2
+    fail=1
+  fi
+  [ -w "$MD" ] || { echo "[preflight] ERROR: 产物目录不可写: $MD" >&2; fail=1; }
+  if [ ! -f "$PM_FILE" ]; then
+    echo "[preflight] WARN: powermetrics 输出不存在: ${PM_FILE}（需用户手动 sudo powermetrics -o 该路径）" >&2
+  else
+    local pm_mtime; pm_mtime=$(stat -f %m "$PM_FILE" 2>/dev/null || echo 0)
+    local pm_age=$(( $(date +%s) - pm_mtime ))
+    [ "$pm_age" -gt 120 ] && echo "[preflight] WARN: powermetrics 文件已 ${pm_age}s 未更新，可能停了" >&2
   fi
 
-  curl -fsS -m 5 "$COMFYUI_URL/system_stats" >/dev/null 2>&1 || \
-    { echo "[preflight] ERROR: ComfyUI 不可达: $COMFYUI_URL" >&2; fail=1; }
+  if [ -f "$MANIFEST" ]; then
+    # 注意：清单末尾可能没有换行，wc -l 会少算一行 → 用 awk 统计非空行
+    local n; n=$(awk 'NF{c++} END{print c+0}' "$MANIFEST")
+    [ "$n" = "$EXPECT_N" ] || { echo "[preflight] ERROR: 清单非空行数 $n != 期望 $EXPECT_N" >&2; fail=1; }
+  fi
+
+  local comfy_ok=0
+  if curl -fsS -m 5 "$COMFYUI_URL/system_stats" >/dev/null 2>&1; then
+    comfy_ok=1
+  else
+    echo "[preflight] ERROR: ComfyUI 不可达: $COMFYUI_URL" >&2; fail=1
+  fi
 
   local resid; resid=$(pgrep -f "resource_stressor|monitor_machine|bench_t2v" 2>/dev/null | grep -v "^$$\$" | tr '\n' ' ')
   [ -z "$resid" ] || { echo "[preflight] ERROR: 存在残留评测进程 PID: $resid" >&2; fail=1; }
@@ -105,7 +159,9 @@ preflight() {
   fi
   [ -z "$NEGATIVE_PROMPT" ] && echo "[preflight] WARN: NEGATIVE_PROMPT 为空（口径需与官方 workflow 一致）" >&2
 
-  if [ -f "$WORKFLOW" ] && [ -x "$PY" ] && [ -f "$MANIFEST" ]; then
+  if [ "$comfy_ok" != "1" ]; then
+    echo "[preflight] NOTE: ComfyUI 不可达，跳过 workflow 远端校验（服务就绪后重跑）" >&2
+  elif [ -f "$WORKFLOW" ] && [ -x "$PY" ] && [ -f "$MANIFEST" ]; then
     "$PY" tools/bench_t2v.py --manifest "$MANIFEST" --out "$OUT/_preflight" \
       --workflow "$WORKFLOW" --comfyui-url "$COMFYUI_URL" --quant "$QUANT" \
       --steps "$STEPS" --frames "$FRAMES" --fps "$FPS" --resolution "$RESOLUTION" \
@@ -127,7 +183,8 @@ PARAMS_JSON=$(printf '{"quant":"%s","resolution":"%s","frames":%s,"fps":%s,"step
   "$QUANT" "$RESOLUTION" "$FRAMES" "$FPS" "$STEPS" "$BATCH" "$CFG_HIGH" "$CFG_LOW" "$SHIFT" "$BOUNDARY" \
   "$SAMPLER" "$SCHEDULER" "${#NEGATIVE_PROMPT}" "$LORA" "$WARMUP" "$RETRIES" "$SWEEP_MODE" "$COOLDOWN_S")
 HASH_FLAG=""; [ "$HASH_WEIGHTS" = "1" ] && HASH_FLAG="--hash-weights"
-"$PY" tools/snapshot_t2v_env.py --out "$OUT/env.json" --repo "$HOME/AA" \
+"$PY" tools/snapshot_t2v_env.py --out "$OUT/env.json" --repo "$REPO" \
+  --calibration-file "$CALIBRATION_FILE" \
   --workflow "$WORKFLOW" --manifest "$MANIFEST" --comfyui-url "$COMFYUI_URL" \
   --models-root "$MODELS_ROOT" --powermetrics-file "$PM_FILE" \
   $HASH_FLAG --params-json "$PARAMS_JSON" || echo "[sweep] WARN: env.json 快照失败（不阻断）" >&2
@@ -160,7 +217,7 @@ run_dim() {
         bandwidth)
           "$PY" tools/resource_stressor.py --kind bandwidth --target "$tier" \
             --bandwidth-mode mixed \
-            --theoretical-bandwidth-gb-s 273 --calibration-file results/bandwidth_calibration_clean.json \
+            --theoretical-bandwidth-gb-s 273 --calibration-file "$CALIBRATION_FILE" \
             --duration 0 --status-file "$unit/stressor_status.jsonl" > "$unit/stressor.log" 2>&1 &
           stressor_pid=$! ;;
       esac
@@ -216,7 +273,7 @@ run_dim() {
 
     { echo "# $(date +%FT%T%z)"; vm_stat; echo; sysctl vm.swapusage; } > "$unit/sysmem_after.txt" 2>&1
 
-    local n; n=$(wc -l < "$unit/workload.jsonl" 2>/dev/null | tr -d ' ')
+    local n; n=$(awk 'NF{c++} END{print c+0}' "$unit/workload.jsonl" 2>/dev/null)
     n=${n:-0}
     local status="ok"
     if [ "$bench_rc" != "0" ] || [ "$n" -lt "$EXPECT_N" ]; then status="FAILED"; fi

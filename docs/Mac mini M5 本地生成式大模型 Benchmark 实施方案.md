@@ -2,6 +2,8 @@
 
 # **Mac mini M5 Pro 本地生成式大模型 Benchmark 实施方案**
 
+> ⚠ **现行执行口径以 `docs/Wan2.2-T2V-A14B_生视频评测方案.md`（v1.10）为准：480p×33 帧×20 步**（官方 `frame_num=81` / `sample_steps=40`，因时间降档）；本文的 81 帧 / 40 步为原始设计。
+
 **版本：** v1.1（依据《Qwen-Image与Wan2.2_生图生视频评测设计方案》适配优化）  
 **日期：** 2026-12-07  
 **硬件目标：** Mac mini M5 Pro（20 核 GPU / 18 核 CPU）/ 64GB 统一内存  
@@ -109,7 +111,7 @@ Apple Silicon CPU 和 GPU 并非两套独立的物理 DRAM 带宽池。CPU+GPU �
 ### **3.2 生视频质量评测（官方 VBench 子集，T2V-A14B 文生视频，约 3 小时）**
 
 - **VBench 子集约 5 条**（约 3 小时；单条 20–60 分钟，按冒烟实测校准条数），从主要维度各抽 1 条：subject consistency / background consistency / motion smoothness / dynamic degree / aesthetic quality（或 imaging quality / overall consistency）。
-- 480p×81 帧×40 步（量化 Q4_K_M 或 Q8_0 以冒烟内存定）；每条固定 seed；失败/超时显式记录，不静默丢弃；结果注明"子集、非全量榜单"。
+- 480p×33 帧×20 步（量化 Q4_K_M 或 Q8_0 以冒烟内存定）；每条固定 seed；失败/超时显式记录，不静默丢弃；结果注明"子集、非全量榜单"。
 - VBench 约 5 条只能扫少量维度，结论只作端侧摸底，不与论文全量分数直接对比。
 
 ### **3.3 评测方法**
@@ -369,7 +371,7 @@ Wan2.2 A14B 使用高噪声和低噪声两个专家，每个专家约 14B 参数
 
 输出视频的 24 FPS 是播放帧率，不等于模型每秒生成 24 帧。必须单独计算 Generated Frames/s。
 
-Wan2.2 走 ComfyUI-GGUF（torch MPS）：Q4_K_M 为主，Q8_0 视冒烟内存定；Lightning 4 步 LoRA 只作性能/吞吐对照，不进质量基线。480p×81 帧×40 步为正式档，720p 属探索档。
+Wan2.2 走 ComfyUI-GGUF（torch MPS）：Q4_K_M 为主，Q8_0 视冒烟内存定；Lightning 4 步 LoRA 只作性能/吞吐对照，不进质量基线。480p×33 帧×20 步为正式档（官方 frame_num=81 / sample_steps=40，因时间降档），720p 属探索档。
 
 ### **5.3 性能提示词集**
 
@@ -403,9 +405,9 @@ Wan 官方仓库提供不同 GPU 上的推理耗时和峰值 GPU 内存测试，
 | Qwen-Image 4bit（mflux） | DiT ~10–12GB + TE ~14GB | 25–32GB，性能摸底 |
 | Wan2.2 T2V-A14B GGUF Q4_K_M | 2×9.7GB + T5 fp8 ~6.7GB + VAE/激活 | 30–40GB（480p）可行 |
 | Wan2.2 T2V-A14B GGUF Q8_0 | 2×15.4GB + T5 ~11GB + 激活 | 45–55GB（480p），盯 swap |
-| Wan2.2 720p×81 帧（Q4） | 激活约为 480p 的 2.5–3 倍 | 探索档，先单条试跑 |
+| Wan2.2 720p×33 帧（Q4） | 激活约为 480p 的 2.5–3 倍 | 探索档，先单条试跑 |
 
-耗时量级（FLOPs 粗算，M5 Pro GPU 有效算力按 15–30 TFLOPS 假设）：Qwen-Image 8bit 1024×1024×30–50 步约 **2–6 分钟/张**；Wan2.2 Q4 480p×81 帧×40 步约 **20–60 分钟/条**；720p 再乘约 2.5–3。推论：生图质量子集控制在 4–5 集 × 10–20 条（约 3 小时）、生视频 VBench 子集约 5 条（约 3 小时）。
+耗时量级（FLOPs 粗算，M5 Pro GPU 有效算力按 15–30 TFLOPS 假设）：Qwen-Image 8bit 1024×1024×30–50 步约 **2–6 分钟/张**；Wan2.2 Q4 480p×33 帧×20 步约 **≈40 分钟/条（12-14 实测外推）**；720p 再乘约 2.5–3。推论：生图质量子集控制在 4–5 集 × 10–20 条（约 3 小时）、生视频 VBench 子集约 5 条（约 3 小时）。
 
 ## **6. 统一内存带宽压力测试**
 
@@ -594,7 +596,7 @@ CPU 和 GPU 压力等级分别校准：
 
 **固定生视频 1 题清单（每档共用，同题配对）：**
 
-- VBench `motion smoothness`：`A red car driving down a city street, with buildings on both sides.`（seed=42；480p×81 帧×16fps×40 步，量化 Q4_K_M 或 Q8_0 以冒烟内存定）。
+- VBench `motion smoothness`：`A red car driving down a city street, with buildings on both sides.`（seed=42；480p×33 帧×16fps×20 步，量化 Q4_K_M 或 Q8_0 以冒烟内存定）。
 - 清单落盘为 manifest：`results/t2v_fixed1_v2.jsonl`（官方 v2；质量线 5 题用 `t2v_fixed5_v2.jsonl`），harness `bench_t2v.py` 用 `--manifest` 读取。
 
 ### **7.1 运行规则**

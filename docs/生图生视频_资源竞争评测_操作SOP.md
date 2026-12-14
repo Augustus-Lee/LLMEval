@@ -33,10 +33,10 @@
 |---|---|---|
 | 量化 | 8bit（质量基线；4/6bit 只作性能摸底，分开报告） | Q4_K_M（Q8_0 视冒烟内存定） |
 | 分辨率 | 1024×1024 | 480p |
-| 步数 / 帧数 / 帧率 | 30 步 | 40 步 / 81 帧 / 16fps |
+| 步数 / 帧数 / 帧率 | 30 步 | **20 步 / 33 帧 / 16fps ≈ 2.06s**（帧数须 4n+1；81 帧已证不可行，见 §13.4；官方 `sample_steps=40`，20 步为加速口径） |
 | 并发 / batch | 1 / 1 | 1 / 1 |
 | 固定题数 | 10 题（官方：GenEval 4 + DPG-Bench 3 + CVTG-2K 3；ChineseWord 自建，默认丢弃） | 1 题（官方 VBench `human_action`）；质量线 5 题 `t2v_fixed5_v2` |
-| 耗时量级（预估） | 2–6 分钟/张，完整 sweep 130 张 ≈ 6.5h | 20–60 分钟/条，完整 sweep 13 条 ≈ 4–13h |
+| 耗时量级（预估） | 2–6 分钟/张，完整 sweep 130 张 ≈ 6.5h | **≈40 分钟/条（外推，12-14 实测 ≈118–122 s/步）**，13 档 × 1 条 + 预热条 1 条 ≈ 9h |
 | 内存量级 | 35–45GB（DiT ~20GB + TE bf16 ~14GB + VAE/激活） | 40–55GB |
 
 > 视频叠 stressor 易 OOM/swap，**强烈建议先冒烟 4 档再全量**（见 §5）。
@@ -118,7 +118,8 @@ ComfyUI 环境**已于 2026-12-09 安装并验证**（本次由用户明确授�
 
 ```bash
 # 1) 启动 ComfyUI（独立目录 + venv，只绑 127.0.0.1）
-ssh macmini-m5-jiuwen 'cd ~/comfyui-bench && nohup ./venv/bin/python main.py --listen 127.0.0.1 --port 8188 --fast-disk > comfy.log 2>&1 < /dev/null & echo $! > comfy.pid'
+ssh macmini-m5-jiuwen 'cd ~/comfyui-bench && nohup ./venv/bin/python main.py --listen 127.0.0.1 --port 8188 --fast-disk --cache-none > comfy.log 2>&1 < /dev/null & echo $! > comfy.pid'
+# ⚠ --cache-none 必加：13 档用同一 prompt+参数，不关缓存时第 2 档起会命中 ComfyUI 执行缓存（实测 e2e 0.004s、计时字段全 null）
 
 # 1b) 节点注册自检（应含 UnetLoaderGGUF / DualCLIPLoaderGGUF / VHS_VideoCombine 等；2026-12-09 实测 1163 节点）
 ssh macmini-m5-jiuwen 'curl -fsS http://127.0.0.1:8188/object_info -o /tmp/objinfo.json && python3 -c "import json; d=json.load(open(\"/tmp/objinfo.json\")); print(len(d)); print(sorted([k for k in d if \"GGUF\" in k])[:8]); print([k for k in d if k.startswith(\"VHS_\")][:5])"'
@@ -135,7 +136,7 @@ ssh macmini-m5-jiuwen 'cd ~/LLMEval && ~/AA/.venv-314/bin/python tools/bench_t2v
 `tools/workflows/README.md` 里的占位符 → 覆盖模板 → 重新校验（这样节点 id 与本机自定义节点 100% 对齐）。
 
 > ⚠ 仍需人工确认的口径：`cfg_high/cfg_low`（默认 4.0/3.0）、`shift`（12.0）、`boundary`（0.875）、
-> `sampler/scheduler`（uni_pc/simple）、**`negative_prompt`（默认空，sweep 会告警；建议显式导出官方负向提示词）**。
+> `sampler/scheduler`（uni_pc/simple）、**`negative_prompt`（脚本默认已设为 Wan2.2 官方默认，137 字，来源 `Wan-Video/Wan2.2` @ main `wan/configs/shared_config.py:19`；13 档必须完全一致）**。
 > 这些值会逐条写进记录，报告需与实际一致。
 > 启动日志预期会打印 `comfyui-workflow-templates is not installed` 的 ERROR（本次主动跳过，仅影响前端模板库，**API 不受影响**）；其余 ERROR 才需处理。
 > 停服务只用 `kill $(cat ~/comfyui-bench/comfy.pid)`（精确 PID），禁止按名称批量 kill。
@@ -168,7 +169,7 @@ nohup bash tools/stress_sweep_t2i.sh > $MD/stress_sweep_run_$TS.log 2>&1 & echo 
 ```bash
 ssh macmini-m5-jiuwen 'cd ~/LLMEval && MD=$HOME/LLMEval/results/Wan2.2-T2V-A14B && mkdir -p "$MD" && TS=$(date +%Y%m%d_%H%M%S) && \
 CALIBRATION_FILE=$HOME/AA/results/bandwidth_calibration_clean.json \
-NEGATIVE_PROMPT="<官方负向提示词>" SWEEP_MODE=full \
+SWEEP_MODE=full \   # NEGATIVE_PROMPT 默认已是官方值，无需再传
 nohup bash tools/stress_sweep_t2v.sh > $MD/stress_sweep_run_$TS.log 2>&1 & echo $! > $MD/stress_sweep_t2v.pid; echo "sweep PID=$(cat $MD/stress_sweep_t2v.pid)"'
 
 `stress_sweep_t2v.sh` 开头会做**前置检查**（venv/清单行数/workflow 存在、ComfyUI 可达、无残留
@@ -188,10 +189,15 @@ stressor/monitor/bench 进程、磁盘与 swap 水位、workflow 模板校验）
 | `MODELS_ROOT` | `~/Models/Wan2.2-T2V-A14B-GGUF` | 权重根（写入 env.json 清单） |
 | `SWEEP_MODE` | `full` | `smoke` = baseline/cpu60/gpu60/bandwidth60 四档 |
 | `WORKFLOW` | `tools/workflows/wan22_t2v_a14b_gguf_api.json` | API 格式模板 |
-| `WARMUP` | `1` | 每档正式计时前的同参数预热条数（不进 workload，保证档位可比） |
+| `FRAMES` | `33` | 帧数（须 4n+1；29/33/37/41/49/81 合法，30 会被取整成 29） |
+| `STEPS` | **`20`** | 正式步数（官方 `sample_steps=40`；加速口径，13 档同口径）→ `split_step=18`（高噪 18 + 低噪 2） |
+| `WARMUP` | `0` |
+| `PREWARM` | `1` | sweep 前跑 1 条**不计入任何档位**的预热条（落 `$OUT/prewarm/`） |
+| `PREWARM_STEPS` | `10` | 预热条步数（可小于正式步数，权重载入与步数无关） |
+| `WARM_LOAD_THRESHOLD` | `5.0` | `load_s` 超过该值（秒）判定为发生了权重加载（`is_warm=false`） |
 | `RETRIES` | `0` | 单条失败重试次数（记 `retry_count`） |
-| `NEGATIVE_PROMPT` | 空 | 建议显式传官方负向提示词；为空会告警 |
-| `CFG_HIGH` / `CFG_LOW` / `SHIFT` / `BOUNDARY` | `4.0` / `3.0` / `12.0` / `0.875` | 采样口径，待与官方核对 |
+| `NEGATIVE_PROMPT` | **官方默认（137 字）** | 脚本默认已填 Wan2.2 官方 `sample_neg_prompt`；覆盖时 13 档必须一致，为空会告警 |
+| `CFG_HIGH` / `CFG_LOW` / `SHIFT` / `BOUNDARY` | `4.0` / `3.0` / `12.0` / `0.875` | 已与官方 `wan_t2v_A14B.py` 核对一致（`sample_guide_scale=(3.0 低噪, 4.0 高噪)` / `sample_shift=12.0` / `boundary=0.875`） |
 | `SAMPLER` / `SCHEDULER` | `uni_pc` / `simple` | 采样器/调度器 |
 | `MONITOR_DURATION` | `14400` | 单档监控时长上限（秒），需 ≥ 预热+正式两条耗时 |
 | `COOLDOWN_S` | `60` | 档间冷却（温度/内存回落） |
@@ -200,7 +206,8 @@ stressor/monitor/bench 进程、磁盘与 swap 水位、workflow 模板校验）
 | `FREE_AFTER` | `0` | `1` = 每档跑完 `POST /free` |
 | `HASH_WEIGHTS` | `0` | `1` = env.json 里对权重算 sha256（10GB 级，慢） |
 
-每档产出：`<dim>_<tier>/{bench/,warmup/,monitor/,workload.jsonl,stressor_status.jsonl,sysmem_before.txt,sysmem_after.txt}`，
+每档产出：`<dim>_<tier>/{bench/,monitor/,workload.jsonl,stressor_status.jsonl,sysmem_before.txt,sysmem_after.txt}`；
+另有 sweep 级预热条 `<OUT>/prewarm/{bench/,workload.jsonl,bench.log}`（不计入任何档位），
 `run.log` 的 `[unit] ... end ... workload=n bench_rc=rc status=ok|FAILED` 行是成败判据。
 ```
 
@@ -212,11 +219,13 @@ stressor/monitor/bench 进程、磁盘与 swap 水位、workflow 模板校验）
 ```bash
 ssh macmini-m5-jiuwen 'cd ~/LLMEval && MD=$HOME/LLMEval/results/Wan2.2-T2V-A14B && mkdir -p "$MD" && TS=$(date +%Y%m%d_%H%M%S) && \
 CALIBRATION_FILE=$HOME/AA/results/bandwidth_calibration_clean.json \
-SWEEP_MODE=smoke NEGATIVE_PROMPT="<官方负向提示词>" \
+SWEEP_MODE=smoke \   # NEGATIVE_PROMPT 默认已是官方值
 nohup bash tools/stress_sweep_t2v.sh > $MD/stress_sweep_run_$TS.log 2>&1 & echo $! > $MD/stress_sweep_t2v.pid'
 ```
 
-注意：每档现在会先跑 `WARMUP=1` 条预热，所以单档墙钟 ≈ 2 条耗时；预热输出在 `<unit>/bench/warmup/`，不进 `workload.jsonl`。
+注意：热启动口径改为 **sweep 前跑 1 条预热条**（`PREWARM=1`，落 `<OUT>/prewarm/`，不进任何档位），档内 `WARMUP=0`，单档墙钟 = 1 条耗时；
+每档记录带 `is_warm`（`load_s ≤ WARM_LOAD_THRESHOLD`）与 `timing_source`（`ws_events`），报告按档统计热/冷/未知。
+原注：每档现在会先跑 `WARMUP=1` 条预热
 
 判据：`run.log` 出现 `[unit] baseline 0 ... start` → 按 `cpu/gpu/bandwidth` 顺序推进；每档 `workload.jsonl` 行数 ≈ 清单题数（生图 10、生视频 1）；视频线持续盯 swap 是否异常增长。
 
@@ -288,7 +297,7 @@ python3 tools/write_t2i_t2v_report.py \
    清单末尾可能没有换行 → `wc -l` 会算成 0，统计一律用 `awk 'NF{c++} END{print c+0}'`。
 8. **同题配对**：跨 13 档必须同 prompt_id + seed + 分辨率 + 步数/帧数；ComfyUI workflow JSON 与 mflux 参数全量存档进 results。
 9. **本轮已补（生视频）**：①`--workflow` 已接入 sweep，并带脚手架模板 + `--validate-workflow` 校验；
-②每档同参数预热（`--warmup`），正式记录为热态耗时，冷加载体现在 `warmup_e2e_s`/`cold_minus_warm_s`；
+②热启动：sweep 前 1 条预热条（`PREWARM=1`，不计入档位）+ 档内 `WARMUP=0`；逐档用 `load_s` 与 `is_warm` 校验是否真的发生权重加载；分段计时与逐步耗时改由 `/ws` 事件还原（`timing_source=ws_events`）；
 ③档前检查 ComfyUI 队列（非空默认拒绝，`--clear-queue` 才清空）；④采样口径参数化并逐条记录
 （cfg/shift/boundary/sampler/scheduler/negative_prompt/split_step/batch_size）；⑤prompt 按节点替换（不再整份
 文本替换）、输出只取视频扩展名；⑥轮询期间检查队列与存活，任务消失即快败（不再白等 2h）；⑦monitor 时长、
@@ -349,7 +358,8 @@ python3 tools/write_t2i_t2v_report.py \
 | 留档 | `INSTALL_NOTES.md`、`requirements-lock.txt`（pip freeze 78 行）、`comfy.log` |
 | workflow 模板 | 已按目标机修正并 `--validate-workflow` 通过：`CLIPLoader`(type=wan)+`umt5_xxl_fp8...safetensors`；`KSamplerAdvanced`；`add_noise`/`return_with_leftover_noise` 用 `enable`/`disable`；去 `trim_to_audio`/`crf` |
 | 模型目录映射 | `~/comfyui-bench/models/{diffusion_models,text_encoders,vae}` 符号链接到 `~/Models/...`（不复制 26GB） |
-| 启动建议 | **加 `--fast-disk`**：A/B 实测 Δswap 40.7GB→4.9GB、available 1.8→10.2GiB、e2e 1285→1201s |
+| 启动建议 | **加 `--fast-disk`**：A/B 实测 Δswap 40.7GB→4.9GB、available 1.8→10.2GiB、e2e 1285→1201s；
+**并加 `--cache-none`**（2026-12-14 实测：不关缓存时同 prompt+参数会命中执行缓存，e2e 0.004s、计时全 null） |
 
 ### 13.2 权重（已完成，4/4 sha256 OK）
 

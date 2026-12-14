@@ -17,10 +17,14 @@
 # 路径全部可用环境变量覆盖（REPO / PY / MANIFEST / WORKFLOW / CALIBRATION_FILE /
 # ARTIFACT_ROOT / PM_FILE / MODELS_ROOT），脚本不再硬编码 ~/AA。
 #
-# 题目口径：13 档均使用固定 1 题；每档 1 条（480p×81 帧×16fps×40 步、Q4_K_M、batch=1）。
+# 题目口径：13 档均使用固定 1 题；每档 1 条（480p×33 帧×16fps×40 步、Q4_K_M、batch=1）。
 # 每档：前置检查 → 起单维度 stressor → 起 monitor + bench → bench 跑完退出 → 停 stressor/monitor
 #       → 记录 sysmem 快照 → 冷却 → 判定该档成功/失败。
-# 每档 bench 内部先跑 $WARMUP 条同参数预热（不进 workload），正式记录为热态耗时。
+#
+# 热启动口径（PREWARM=1，默认开）：sweep 前先跑 1 条**不计入任何档位**的预热条（落 $OUT/prewarm/，
+# 步数可用 PREWARM_STEPS 调小，权重载入与步数无关），把 26GB 权重载入并热身 MPS 内核；
+# 之后 13 档全部为热态。档内不再跑预热（WARMUP=0）。每档记录用 load_s 与
+# --warm-load-threshold 判定是否真的发生了权重加载（is_warm 字段），由报告汇总。
 #
 # 档位口径（共 13 档）：
 #   baseline（tier 0）：无压力，生视频基线。
@@ -69,9 +73,9 @@ WORKFLOW="${WORKFLOW:-$REPO/tools/workflows/wan22_t2v_a14b_gguf_api.json}"
 SWEEP_MODE="${SWEEP_MODE:-full}"
 QUANT="${QUANT:-Q4_K_M}"
 RESOLUTION="${RESOLUTION:-480p}"
-FRAMES="${FRAMES:-81}"
+FRAMES="${FRAMES:-33}"
 FPS="${FPS:-16}"
-STEPS="${STEPS:-40}"
+STEPS="${STEPS:-20}"          # 性能加速口径（官方 sample_steps=40；为控制时长降为 20，13 档同口径）
 BATCH="${BATCH:-1}"
 CFG_HIGH="${CFG_HIGH:-4.0}"          # 高噪专家 guidance（⚠ 待与官方口径核对）
 CFG_LOW="${CFG_LOW:-3.0}"            # 低噪专家 guidance（⚠ 待与官方口径核对）
@@ -79,9 +83,15 @@ SHIFT="${SHIFT:-12.0}"
 BOUNDARY="${BOUNDARY:-0.875}"        # 专家切换边界占 steps 比例（⚠ 待与官方口径核对）
 SAMPLER="${SAMPLER:-uni_pc}"
 SCHEDULER="${SCHEDULER:-simple}"
-NEGATIVE_PROMPT="${NEGATIVE_PROMPT:-}"   # ⚠ 建议显式导出官方负向提示词；为空会告警但照跑
+# 负向提示词：Wan2.2 官方默认（来源 Wan-Video/Wan2.2 @ main, wan/configs/shared_config.py:19
+#   wan_shared_cfg.sample_neg_prompt）；可用环境变量覆盖，但 13 档必须完全一致
+NEGATIVE_PROMPT="${NEGATIVE_PROMPT:-色调艳丽，过曝，静态，细节模糊不清，字幕，风格，作品，画作，画面，静止，整体发灰，最差质量，低质量，JPEG压缩残留，丑陋的，残缺的，多余的手指，画得不好的手部，画得不好的脸部，畸形的，毁容的，形态畸形的肢体，手指融合，静止不动的画面，杂乱的背景，三条腿，背景人很多，倒着走}"
 LORA="${LORA:-}"
-WARMUP="${WARMUP:-1}"
+WARMUP="${WARMUP:-0}"          # 档内预热条数；热启动改由 PREWARM 阶段负责
+PREWARM="${PREWARM:-1}"          # 1 = sweep 前跑 1 条不计入档位的预热条
+PREWARM_STEPS="${PREWARM_STEPS:-10}"   # 预热条步数（可小于正式步数，权重载入与步数无关）
+WARM_LOAD_THRESHOLD="${WARM_LOAD_THRESHOLD:-5.0}"   # load_s 超过该值判定为发生了权重加载（非热态）
+WARM_FIRST_STEP_RATIO="${WARM_FIRST_STEP_RATIO:-1.5}"   # first_step_s / 高噪 step p50 超过该比值判定为含冷启动代价
 RETRIES="${RETRIES:-0}"
 EXPECT_N="${EXPECT_N:-1}"            # 清单题数（预热不计入）
 MONITOR_DURATION="${MONITOR_DURATION:-14400}"   # 单档监控时长上限（秒）；需 ≥ 预热+正式两条耗时
@@ -179,15 +189,57 @@ if ! preflight; then
 fi
 
 # ---------------- 环境/口径快照 ----------------
-PARAMS_JSON=$(printf '{"quant":"%s","resolution":"%s","frames":%s,"fps":%s,"steps":%s,"batch":%s,"cfg_high":%s,"cfg_low":%s,"shift":%s,"boundary":%s,"sampler":"%s","scheduler":"%s","negative_prompt_len":%s,"lora":"%s","warmup":%s,"retries":%s,"sweep_mode":"%s","cooldown_s":%s}' \
+PARAMS_JSON=$(printf '{"quant":"%s","resolution":"%s","frames":%s,"fps":%s,"steps":%s,"batch":%s,"cfg_high":%s,"cfg_low":%s,"shift":%s,"boundary":%s,"sampler":"%s","scheduler":"%s","negative_prompt_len":%s,"lora":"%s","warmup":%s,"prewarm":%s,"prewarm_steps":%s,"retries":%s,"sweep_mode":"%s","cooldown_s":%s}' \
   "$QUANT" "$RESOLUTION" "$FRAMES" "$FPS" "$STEPS" "$BATCH" "$CFG_HIGH" "$CFG_LOW" "$SHIFT" "$BOUNDARY" \
-  "$SAMPLER" "$SCHEDULER" "${#NEGATIVE_PROMPT}" "$LORA" "$WARMUP" "$RETRIES" "$SWEEP_MODE" "$COOLDOWN_S")
+  "$SAMPLER" "$SCHEDULER" "${#NEGATIVE_PROMPT}" "$LORA" "$WARMUP" "$PREWARM" "$PREWARM_STEPS" \
+  "$RETRIES" "$SWEEP_MODE" "$COOLDOWN_S")
 HASH_FLAG=""; [ "$HASH_WEIGHTS" = "1" ] && HASH_FLAG="--hash-weights"
 "$PY" tools/snapshot_t2v_env.py --out "$OUT/env.json" --repo "$REPO" \
   --calibration-file "$CALIBRATION_FILE" \
   --workflow "$WORKFLOW" --manifest "$MANIFEST" --comfyui-url "$COMFYUI_URL" \
   --models-root "$MODELS_ROOT" --powermetrics-file "$PM_FILE" \
   $HASH_FLAG --params-json "$PARAMS_JSON" || echo "[sweep] WARN: env.json 快照失败（不阻断）" >&2
+
+# ---------------- 预热条（不计入任何档位）----------------
+if [ "$PREWARM" = "1" ]; then
+  PW="$OUT/prewarm"
+  mkdir -p "$PW"
+  log "[prewarm] start $(date +%H:%M:%S) frames=$FRAMES steps=${PREWARM_STEPS}（不计入任何档位）"
+  "$PY" tools/bench_t2v.py \
+    --manifest "$MANIFEST" \
+    --task t2v \
+    --quant "$QUANT" \
+    --resolution "$RESOLUTION" \
+    --frames "$FRAMES" \
+    --fps "$FPS" \
+    --steps "$PREWARM_STEPS" \
+    --batch-size "$BATCH" \
+    --cfg-high "$CFG_HIGH" \
+    --cfg-low "$CFG_LOW" \
+    --shift "$SHIFT" \
+    --boundary "$BOUNDARY" \
+    --sampler "$SAMPLER" \
+    --scheduler "$SCHEDULER" \
+    --negative-prompt "$NEGATIVE_PROMPT" \
+    --lora "$LORA" \
+    --warmup 0 \
+    --retries 0 \
+    --warm-load-threshold "$WARM_LOAD_THRESHOLD" \
+    --warm-first-step-ratio "$WARM_FIRST_STEP_RATIO" \
+    --workflow "$WORKFLOW" \
+    --comfyui-url "$COMFYUI_URL" \
+    --out "$PW/bench" \
+    --live-counters-file "$PW/workload.jsonl" \
+    > "$PW/bench.log" 2>&1
+  pw_rc=$?
+  pw_n=$(awk 'NF{c++} END{print c+0}' "$PW/workload.jsonl" 2>/dev/null)
+  pw_n=${pw_n:-0}
+  log "[prewarm] end $(date +%H:%M:%S) rc=$pw_rc workload=${pw_n}（模型应已载入；后续档位 load_s 超过阈值需在报告标注）"
+  if [ "$pw_rc" != "0" ] || [ "$pw_n" -lt 1 ]; then
+    log "[sweep] WARN: 预热条失败（rc=$pw_rc n=${pw_n}），继续跑档位，但 baseline 可能为冷启动"
+  fi
+  if [ "$COOLDOWN_S" != "0" ]; then sleep "$COOLDOWN_S"; fi
+fi
 
 UNITS_OK=0
 UNITS_FAIL=0
@@ -257,6 +309,8 @@ run_dim() {
       --negative-prompt "$NEGATIVE_PROMPT" \
       --lora "$LORA" \
       --warmup "$WARMUP" \
+      --warm-load-threshold "$WARM_LOAD_THRESHOLD" \
+      --warm-first-step-ratio "$WARM_FIRST_STEP_RATIO" \
       --retries "$RETRIES" \
       --workflow "$WORKFLOW" \
       --comfyui-url "$COMFYUI_URL" \

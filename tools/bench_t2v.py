@@ -23,8 +23,12 @@
   为保证 13 档可比，默认每档先跑 --warmup 条同参数预热（输出落 <out>/warmup/，不计入 workload），
   正式记录为「热态」耗时，冷加载代价体现在 warmup_e2e_s / cold_minus_warm_s。
   分段计时（load / text_encode / denoise_high_noise / denoise_low_noise / expert_switch /
-  vae_decode / save）从 /history 的 status.messages 逐节点时间戳还原；该结构随 ComfyUI 版本变化，
-  取不到时保持 null，不估算、不补 0（segment_source 标明来源）。
+  vae_decode / save）与逐步耗时（first_step_s / denoise_*_step_p50|p95）**从 /ws 事件还原**：
+  ComfyUI 的 /history 里只有 execution_start/cached/success/error/interrupted，没有逐节点
+  executing 事件，因此必须订阅 /ws?clientId=<本次 client_id>（仅标准库实现，无第三方依赖）。
+  取不到时保持 null，不估算、不补 0（timing_source / segment_source 标明来源）。
+  热启动校验：loader 节点一定会执行，是否真的从磁盘加载权重看 load_s 是否超过
+  --warm-load-threshold（默认 5s）→ is_warm（True/False/None=未知）。
 
 前置校验（fail-fast，避免白跑 2h）
   --validate-workflow  只校验模板后退出：结构、占位符覆盖、class_type 是否存在于 /object_info、
@@ -35,12 +39,16 @@
 from __future__ import annotations
 
 import argparse
+import base64
 import copy
 import hashlib
 import json
 import os
 import re
+import socket
+import struct
 import sys
+import threading
 import time
 import urllib.parse
 import urllib.request
@@ -78,6 +86,13 @@ _PLACEHOLDER_LIKE_RE = re.compile(r"\{[A-Za-z_][A-Za-z0-9_]*\}")
 
 _SEGMENT_KEYS = ("load_s", "text_encode_s", "denoise_high_noise_s", "denoise_low_noise_s",
                  "expert_switch_s", "denoise_total_s", "denoise_step_s", "vae_decode_s", "save_s")
+# 逐步耗时（来自 /ws progress 事件）
+_STEP_KEYS = ("first_step_s", "denoise_step_p50_s", "denoise_step_p95_s",
+              "denoise_high_step_p50_s", "denoise_high_step_p95_s",
+              "denoise_low_step_p50_s", "denoise_low_step_p95_s")
+# 热启动校验 / 计时来源
+_CHECK_KEYS = ("loader_node_count", "is_warm", "warm_load_threshold_s", "warm_first_step_ratio",
+               "first_step_ratio", "timing_source", "ws_event_count", "ws_error")
 
 
 # ---------------------------------------------------------------------------
@@ -419,14 +434,351 @@ def _load_workflow(path: str) -> Tuple[dict, str]:
 # 分段计时（best-effort：取不到就 null）
 # ---------------------------------------------------------------------------
 
+# ---------------------------------------------------------------------------
+# /ws 事件订阅（仅标准库）与逐节点 / 逐步耗时还原
+# ---------------------------------------------------------------------------
+
+class _WSClosed(Exception):
+    """对端关闭连接（正常结束，不记为错误）。"""
+
+
+class MiniWebSocket:
+    """最小 WebSocket 客户端：只读文本帧 + 自动 pong，用于订阅 ComfyUI /ws 事件。
+
+    ComfyUI 的 /history 里没有逐节点 executing 事件（只有 execution_start / execution_cached /
+    execution_success / execution_error / execution_interrupted），逐节点与逐步耗时必须从
+    /ws?clientId=<本次提交用的 client_id> 的 executing / progress 事件还原。
+    """
+
+    def __init__(self, host: str, client_id: str, path: str = "/ws",
+                 connect_timeout: float = 10.0, read_timeout: float = 1.0):
+        u = urllib.parse.urlparse(host if "://" in host else f"http://{host}")
+        self.hostname = u.hostname or "127.0.0.1"
+        self.port = u.port or (443 if u.scheme == "https" else 80)
+        self.path = path
+        self.client_id = client_id
+        self.connect_timeout = float(connect_timeout)
+        self.read_timeout = float(read_timeout)
+        self.sock: Optional[socket.socket] = None
+        self.events: List[Dict[str, Any]] = []
+        self.error: Optional[str] = None
+        self._lock = threading.Lock()
+        self._stop = threading.Event()
+        self._thread: Optional[threading.Thread] = None
+        self._pending = bytearray()
+
+    # -- 连接 / 关闭 ---------------------------------------------------
+    def connect(self) -> None:
+        s = socket.create_connection((self.hostname, self.port), timeout=self.connect_timeout)
+        key = base64.b64encode(os.urandom(16)).decode("ascii")
+        req = (f"GET {self.path}?clientId={self.client_id} HTTP/1.1\r\n"
+               f"Host: {self.hostname}:{self.port}\r\n"
+               "Upgrade: websocket\r\nConnection: Upgrade\r\n"
+               f"Sec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n\r\n")
+        s.sendall(req.encode("ascii"))
+        buf = b""
+        while b"\r\n\r\n" not in buf:
+            chunk = s.recv(4096)
+            if not chunk:
+                raise ConnectionError("WebSocket 握手失败：连接被关闭")
+            buf += chunk
+            if len(buf) > 65536:
+                raise ConnectionError("WebSocket 握手失败：响应头过长")
+        head, _, rest = buf.partition(b"\r\n\r\n")
+        status_line = head.split(b"\r\n", 1)[0].decode("latin-1")
+        if " 101 " not in status_line:
+            raise ConnectionError(f"WebSocket 握手失败：{status_line}")
+        accept = base64.b64encode(hashlib.sha1(
+            (key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode("ascii")).digest()).decode("ascii")
+        if accept.encode("ascii") not in head:
+            raise ConnectionError("WebSocket 握手失败：Sec-WebSocket-Accept 不匹配")
+        s.settimeout(self.read_timeout)
+        self.sock = s
+        self._pending = bytearray(rest)
+
+    def start(self) -> "MiniWebSocket":
+        self.connect()
+        self._thread = threading.Thread(target=self._run, name="bench-t2v-ws", daemon=True)
+        self._thread.start()
+        return self
+
+    def close(self) -> None:
+        self._stop.set()
+        if self._thread is not None:
+            self._thread.join(timeout=5.0)
+            self._thread = None
+        if self.sock is not None:
+            try:
+                self.sock.close()
+            except OSError:
+                pass
+            self.sock = None
+
+    def snapshot(self) -> List[Dict[str, Any]]:
+        with self._lock:
+            return list(self.events)
+
+    # -- 帧读写 -------------------------------------------------------
+    def _read_exact(self, n: int) -> bytes:
+        buf = bytearray(self._pending)
+        while len(buf) < n:
+            try:
+                chunk = self.sock.recv(max(4096, n - len(buf)))
+            except socket.timeout:
+                if self._stop.is_set():
+                    raise _WSClosed("已停止")
+                continue
+            if not chunk:
+                raise _WSClosed("对端关闭连接")
+            buf.extend(chunk)
+        out = bytes(buf[:n])
+        self._pending = bytearray(buf[n:])
+        return out
+
+    def _send_frame(self, opcode: int, payload: bytes = b"") -> None:
+        header = bytearray([0x80 | opcode])
+        n = len(payload)
+        if n < 126:
+            header.append(0x80 | n)
+        elif n < 65536:
+            header.append(0x80 | 126)
+            header.extend(struct.pack(">H", n))
+        else:
+            header.append(0x80 | 127)
+            header.extend(struct.pack(">Q", n))
+        mask = os.urandom(4)
+        header.extend(mask)
+        masked = bytes(b ^ mask[i % 4] for i, b in enumerate(payload))
+        self.sock.sendall(bytes(header) + masked)
+
+    def _run(self) -> None:
+        frag = bytearray()
+        try:
+            while not self._stop.is_set():
+                hdr = self._read_exact(2)
+                b1, b2 = hdr[0], hdr[1]
+                fin = bool(b1 & 0x80)
+                opcode = b1 & 0x0F
+                masked = bool(b2 & 0x80)
+                ln = b2 & 0x7F
+                if ln == 126:
+                    ln = struct.unpack(">H", self._read_exact(2))[0]
+                elif ln == 127:
+                    ln = struct.unpack(">Q", self._read_exact(8))[0]
+                mask = self._read_exact(4) if masked else None
+                payload = self._read_exact(ln) if ln else b""
+                if mask:
+                    payload = bytes(b ^ mask[i % 4] for i, b in enumerate(payload))
+                if opcode == 0x8:                      # close
+                    break
+                if opcode == 0x9:                      # ping → pong
+                    try:
+                        self._send_frame(0xA, payload)
+                    except OSError:
+                        break
+                    continue
+                if opcode == 0xA:                      # pong
+                    continue
+                if opcode in (0x0, 0x1, 0x2):
+                    frag.extend(payload)
+                    if not fin:
+                        continue
+                    data = bytes(frag)
+                    frag = bytearray()
+                    try:
+                        msg = json.loads(data.decode("utf-8"))
+                    except (UnicodeDecodeError, json.JSONDecodeError):
+                        continue                        # 二进制预览帧等，跳过
+                    if isinstance(msg, dict):
+                        with self._lock:
+                            self.events.append({"recv": time.time(),
+                                                "type": msg.get("type"),
+                                                "data": msg.get("data") or {}})
+        except _WSClosed:
+            pass                                   # 对端关闭：正常收尾
+        except Exception as e:  # noqa: BLE001
+            with self._lock:
+                self.error = f"{type(e).__name__}: {e}"
+
+
+def _finite(v: Any) -> bool:
+    return isinstance(v, (int, float)) and not isinstance(v, bool)
+
+
+def _pct(values: List[float], q: float) -> Optional[float]:
+    vals = sorted(float(v) for v in values if isinstance(v, (int, float)) and not isinstance(v, bool))
+    if not vals:
+        return None
+    if len(vals) == 1:
+        return round(vals[0], 3)
+    pos = (len(vals) - 1) * (float(q) / 100.0)
+    lo = int(pos)
+    hi = min(lo + 1, len(vals) - 1)
+    return round(vals[lo] + (vals[hi] - vals[lo]) * (pos - lo), 3)
+
+
+def timings_from_events(events: List[Dict[str, Any]], prompt_id: Optional[str],
+                        submit_epoch: float) -> List[Dict[str, Any]]:
+    """从 /ws 事件还原逐节点耗时：executing 为边界，execution_success/error 收尾。"""
+    bnd: List[Tuple[float, str, Optional[str]]] = []
+    for ev in events or []:
+        name = ev.get("type")
+        data = ev.get("data") or {}
+        pid = data.get("prompt_id")
+        recv = ev.get("recv")
+        if not isinstance(recv, (int, float)) or isinstance(recv, bool):
+            continue
+        if prompt_id is not None and pid is not None and str(pid) != str(prompt_id):
+            continue
+        if name == "executing":
+            node = data.get("node")
+            bnd.append((float(recv), "executing", str(node) if node is not None else None))
+        elif name in ("execution_success", "execution_error", "execution_interrupted"):
+            bnd.append((float(recv), str(name), None))
+    if not bnd:
+        return []
+    bnd.sort(key=lambda e: e[0])
+    starts: Dict[str, float] = {}
+    out: List[Dict[str, Any]] = []
+    for i, (ts, name, node) in enumerate(bnd):
+        if name != "executing" or node is None or node in starts:
+            continue
+        starts[node] = ts
+        end = bnd[i + 1][0] if i + 1 < len(bnd) else ts
+        out.append({"node": node,
+                    "start_offset_s": round(ts - float(submit_epoch), 3),
+                    "dur_s": round(max(end - ts, 0.0), 3)})
+    out.sort(key=lambda d: d["start_offset_s"])
+    return out
+
+
+def step_timings_from_events(events: List[Dict[str, Any]], prompt_id: Optional[str],
+                             node_starts: Dict[str, float]) -> Dict[str, List[float]]:
+    """从 /ws progress 事件还原每个采样节点的逐步耗时（首步以 executing 起点为 0）。"""
+    first_seen: Dict[str, Dict[int, float]] = {}
+    for ev in events or []:
+        if ev.get("type") != "progress":
+            continue
+        data = ev.get("data") or {}
+        pid = data.get("prompt_id")
+        recv = ev.get("recv")
+        node = data.get("node")
+        if node is None or not isinstance(recv, (int, float)) or isinstance(recv, bool):
+            continue
+        if prompt_id is not None and pid is not None and str(pid) != str(prompt_id):
+            continue
+        try:
+            value = int(data.get("value"))
+        except (TypeError, ValueError):
+            continue
+        if value <= 0:
+            continue
+        first_seen.setdefault(str(node), {}).setdefault(value, float(recv))
+    out: Dict[str, List[float]] = {}
+    for node, vals in first_seen.items():
+        prev = node_starts.get(node)
+        steps: List[float] = []
+        for k in sorted(vals):
+            t = vals[k]
+            if prev is None:
+                prev = t
+                continue                     # 无 executing 起点 → 首步无法定界，跳过
+            steps.append(round(max(t - prev, 0.0), 3))
+            prev = t
+        if steps:
+            out[node] = steps
+    return out
+
+
+def segments_from_events(events: List[Dict[str, Any]], prompt_id: Optional[str],
+                         submit_epoch: float, wf: dict, params: Dict[str, Any],
+                         warm_load_threshold_s: float = 5.0,
+                         warm_first_step_ratio: float = 1.5) -> Dict[str, Any]:
+    """由 /ws 事件产出分段计时 + 逐步耗时 + 热启动校验字段。"""
+    timings = timings_from_events(events, prompt_id, submit_epoch)
+    segs = segments_from_timings(timings, wf, params)
+    for k in _STEP_KEYS:
+        segs[k] = None
+    node_starts = {t["node"]: float(submit_epoch) + t["start_offset_s"] for t in timings}
+    steps_by_node = step_timings_from_events(events, prompt_id, node_starts)
+    cls = {nid: str((node or {}).get("class_type") or "") for nid, node in (wf or {}).items()}
+    ordered = sorted([n for n in steps_by_node if "ksampler" in cls.get(n, "").lower()],
+                     key=lambda n: node_starts.get(n, 0.0))
+    high = low = None
+    for n in ordered:
+        inp = ((wf.get(n) or {}).get("inputs") or {})
+        if high is None and "end_at_step" in inp:
+            high = n
+        elif low is None and "start_at_step" in inp:
+            low = n
+    if high is None and low is None and len(ordered) >= 2:
+        high, low = ordered[0], ordered[1]
+    all_steps: List[float] = []
+    for n in ordered:
+        all_steps.extend(steps_by_node.get(n, []))
+    high_steps = steps_by_node.get(high, []) if high else []
+    low_steps = steps_by_node.get(low, []) if low else []
+    if high_steps:
+        segs["first_step_s"] = round(high_steps[0], 3)
+    segs["denoise_step_p50_s"] = _pct(all_steps, 50)
+    segs["denoise_step_p95_s"] = _pct(all_steps, 95)
+    segs["denoise_high_step_p50_s"] = _pct(high_steps, 50)
+    segs["denoise_high_step_p95_s"] = _pct(high_steps, 95)
+    segs["denoise_low_step_p50_s"] = _pct(low_steps, 50)
+    segs["denoise_low_step_p95_s"] = _pct(low_steps, 95)
+    loader_nodes = [t["node"] for t in timings if "loader" in cls.get(t["node"], "").lower()]
+    segs["loader_node_count"] = len(loader_nodes)
+    thr = float(warm_load_threshold_s)
+    segs["warm_load_threshold_s"] = thr
+    ratio_thr = float(warm_first_step_ratio)
+    segs["warm_first_step_ratio"] = ratio_thr
+    load_s = segs.get("load_s")
+    first = segs.get("first_step_s")
+    p50_high = segs.get("denoise_high_step_p50_s")
+    ratio: Optional[float] = None
+    if _finite(first) and _finite(p50_high) and float(p50_high) > 0:
+        ratio = round(float(first) / float(p50_high), 3)
+    segs["first_step_ratio"] = ratio
+    # 冷/热判据（双信号）：loader 节点耗时**不含**权重真正载入（权重在首个采样步内载入），
+    # 因此必须同时看首步相对稳态步的比值。
+    load_ok = None if load_s is None else (float(load_s) <= thr)
+    ratio_ok = None if ratio is None else (ratio <= ratio_thr)
+    signals = [x for x in (load_ok, ratio_ok) if x is not None]
+    if not signals:
+        segs["is_warm"] = None
+    elif any(x is False for x in signals):
+        segs["is_warm"] = False
+    else:
+        segs["is_warm"] = True
+    segs["timing_source"] = "ws_events" if timings else None
+    segs["ws_event_count"] = len(events or [])
+    if timings:
+        segs["segment_source"] = "ws_events"
+    return segs
+
+
 def node_timings(hist: dict, submit_epoch: float) -> List[Dict[str, Any]]:
-    """从 history.status.messages 还原逐节点耗时；结构不符时返回空列表。"""
+    """从 history.status.messages 还原逐节点耗时；结构不符时返回空列表。
+
+    兼容两种结构：``[ts, name, data]``（旧）与 ``(event, data)``（ComfyUI 当前版本，
+    时间戳在 ``data["timestamp"]``，毫秒）。注意：当前 ComfyUI 的 status.messages 里
+    **没有逐节点 executing 事件**，因此本函数通常返回空列表，逐节点耗时改由 /ws 事件还原。
+    """
     msgs = ((hist or {}).get("status") or {}).get("messages") or []
     evs: List[Tuple[float, str, Optional[str]]] = []
     for m in msgs:
-        if not (isinstance(m, (list, tuple)) and len(m) >= 3):
+        if not isinstance(m, (list, tuple)):
             continue
-        ts, name, data = m[0], m[1], m[2]
+        if len(m) >= 3:
+            ts, name, data = m[0], m[1], m[2]
+        elif len(m) == 2:
+            name, data = m[0], m[1]
+            ts = (data or {}).get("timestamp") if isinstance(data, dict) else None
+            if isinstance(ts, bool) or not isinstance(ts, (int, float)):
+                continue
+            ts = float(ts) / 1000.0          # ComfyUI 的 timestamp 固定是毫秒
+        else:
+            continue
         if isinstance(ts, bool) or not isinstance(ts, (int, float)):
             continue
         data = data if isinstance(data, dict) else {}
@@ -503,13 +855,19 @@ def segments_from_timings(timings: List[Dict[str, Any]], wf: dict,
 
 class ComfyClient:
     def __init__(self, host: str, workflow_template: dict, poll_s: float = 2.0,
-                 timeout_s: float = 7200.0, queue_check_every: int = 5):
+                 timeout_s: float = 7200.0, queue_check_every: int = 5,
+                 use_ws: bool = True, warm_load_threshold_s: float = 5.0,
+                 warm_first_step_ratio: float = 1.5):
         self.host = host.rstrip("/")
         self.tpl = workflow_template
         self.client_id = uuid.uuid4().hex
         self.poll_s = float(poll_s)
         self.timeout_s = float(timeout_s)
         self.queue_check_every = max(1, int(queue_check_every))
+        self.use_ws = bool(use_ws)
+        self.warm_load_threshold_s = float(warm_load_threshold_s)
+        self.warm_first_step_ratio = float(warm_first_step_ratio)
+        self.ws_error: Optional[str] = None
 
     # -- 只读探测 -------------------------------------------------------
     def ping(self) -> bool:
@@ -555,7 +913,19 @@ class ComfyClient:
         workflow = self._fill(prompt, seed, params)
         submit_epoch = time.time()
         t0 = time.monotonic()
-        comfy_id = _submit(self.host, workflow, self.client_id)
+        ws = None
+        if self.use_ws:
+            try:
+                ws = MiniWebSocket(self.host, self.client_id).start()
+            except Exception as e:  # noqa: BLE001
+                ws = None
+                self.ws_error = f"{type(e).__name__}: {e}"
+        try:
+            comfy_id = _submit(self.host, workflow, self.client_id)
+        except Exception:
+            if ws is not None:
+                ws.close()
+            raise
 
         deadline = t0 + float(params.get("timeout_s", self.timeout_s))
         poll_s = float(params.get("poll_s", self.poll_s))
@@ -580,6 +950,12 @@ class ComfyClient:
                         f"任务 {comfy_id} 从队列消失且无 history（可能被 interrupt/clear 或 ComfyUI 重启）")
             time.sleep(poll_s)
         e2e = time.monotonic() - t0
+        events: List[Dict[str, Any]] = []
+        ws_err = None
+        if ws is not None:
+            ws.close()
+            events = ws.snapshot()
+            ws_err = ws.error
         if hist is None:
             raise TimeoutError(f"ComfyUI 未在 {params.get('timeout_s', self.timeout_s)}s 内完成 {prompt_id}")
 
@@ -595,12 +971,27 @@ class ComfyClient:
         out_path = os.path.join(out_dir, f"{prompt_id}{ext}")
         _download(self.host, out_path, filename, subfolder, node_type)
 
-        timings = node_timings(hist, submit_epoch)
-        segs = segments_from_timings(timings, workflow, params)
+        segs = segments_from_events(events, comfy_id, submit_epoch, workflow, params,
+                                    self.warm_load_threshold_s, self.warm_first_step_ratio)
+        timings = timings_from_events(events, comfy_id, submit_epoch)
+        if not timings:                      # 兜底：/history（当前 ComfyUI 通常为空）
+            timings = node_timings(hist, submit_epoch)
+            if timings:
+                segs = segments_from_timings(timings, workflow, params)
+                for k in _STEP_KEYS:
+                    segs[k] = None
+                segs["loader_node_count"] = None
+                segs["is_warm"] = None
+                segs["warm_load_threshold_s"] = self.warm_load_threshold_s
+                segs["warm_first_step_ratio"] = self.warm_first_step_ratio
+                segs["first_step_ratio"] = None
+                segs["timing_source"] = "history_status_messages"
+                segs["ws_event_count"] = len(events)
         res = {"e2e_s": round(e2e, 3), "output_path": out_path,
                "output_sha256": _sha256_file(out_path),
                "comfy_prompt_id": comfy_id,
-               "node_timings": timings}
+               "node_timings": timings,
+               "ws_error": ws_err or self.ws_error}
         res.update(segs)
         return res
 
@@ -626,7 +1017,7 @@ def main(argv=None) -> int:
     p.add_argument("--resolution", default="480p")
     p.add_argument("--frames", type=int, default=81)
     p.add_argument("--fps", type=int, default=16)
-    p.add_argument("--steps", type=int, default=40)
+    p.add_argument("--steps", type=int, default=20)
     p.add_argument("--batch-size", type=int, default=1)
     p.add_argument("--comfyui-url", default="http://127.0.0.1:8188")
     p.add_argument("--workflow", default=None,
@@ -647,7 +1038,12 @@ def main(argv=None) -> int:
     p.add_argument("--negative-prompt", default="")
     p.add_argument("--lora", default="", help="LoRA 名称/版本；质量基线应留空")
     # 预热 / 重试 / 队列
-    p.add_argument("--warmup", type=int, default=1, help="每档正式计时前的同参数预热条数（不进 workload）")
+    p.add_argument("--warmup", type=int, default=0, help="每档正式计时前的同参数预热条数（不进 workload）；热启动口径由 sweep 的 PREWARM 阶段负责")
+    p.add_argument("--no-ws", action="store_true", help="禁用 /ws 事件订阅（分段计时与热启动校验将缺失）")
+    p.add_argument("--warm-load-threshold", type=float, default=5.0,
+                   help="load_s 超过该阈值（秒）判定为发生了权重加载（非热态）")
+    p.add_argument("--warm-first-step-ratio", type=float, default=1.5,
+                   help="first_step_s / 高噪 step p50 超过该比值判定为含冷启动代价（非热态）")
     p.add_argument("--warmup-seed-offset", type=int, default=1000)
     p.add_argument("--retries", type=int, default=0, help="单条失败后的重试次数（记录 retry_count）")
     p.add_argument("--retry-sleep", type=float, default=5.0, help="重试前等待秒数")
@@ -705,7 +1101,9 @@ def main(argv=None) -> int:
     first_seed = int(items[0].get("seed", 0)) if items else 0
     probe_mapping = build_mapping(params, "<validate>", first_seed)
 
-    client = ComfyClient(args.comfyui_url, tpl, poll_s=args.poll_seconds, timeout_s=args.timeout)
+    client = ComfyClient(args.comfyui_url, tpl, poll_s=args.poll_seconds, timeout_s=args.timeout,
+                        use_ws=not args.no_ws, warm_load_threshold_s=args.warm_load_threshold,
+                        warm_first_step_ratio=args.warm_first_step_ratio)
 
     if args.validate_workflow:
         obj = None
@@ -793,6 +1191,12 @@ def main(argv=None) -> int:
             "denoise_high_noise_s": None, "denoise_low_noise_s": None,
             "expert_switch_s": None, "denoise_total_s": None, "denoise_step_s": None,
             "vae_decode_s": None, "save_s": None, "segment_source": None,
+            "first_step_s": None, "denoise_step_p50_s": None, "denoise_step_p95_s": None,
+            "denoise_high_step_p50_s": None, "denoise_high_step_p95_s": None,
+            "denoise_low_step_p50_s": None, "denoise_low_step_p95_s": None,
+            "loader_node_count": None, "is_warm": None, "warm_load_threshold_s": None,
+            "warm_first_step_ratio": None, "first_step_ratio": None,
+            "timing_source": None, "ws_event_count": None, "ws_error": None,
             "node_timings": None, "comfy_prompt_id": None,
             "end_to_end_s": None, "output_path": None, "output_sha256": None,
             "error": error, "retry_count": retry_count,
@@ -844,10 +1248,10 @@ def main(argv=None) -> int:
         rec = _record(it, st, retry_count, err)
         if st:
             for k in ("e2e_s", "output_path", "output_sha256", "comfy_prompt_id",
-                      "node_timings", "segment_source"):
+                      "node_timings", "segment_source") + _CHECK_KEYS:
                 if k in st:
                     rec[k] = st[k]
-            for k in _SEGMENT_KEYS:
+            for k in _SEGMENT_KEYS + _STEP_KEYS:
                 if k in st:
                     rec[k] = st[k]
             rec["end_to_end_s"] = st["e2e_s"]

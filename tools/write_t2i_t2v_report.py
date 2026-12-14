@@ -11,7 +11,12 @@
 指标口径（与文本 write_sweep_report.py 对齐）：
   - 端到端 e2e 为该档全部成功记录的 end_to_end_s 均值；
   - 加载耗时字段：生图 ``model_load_s``、生视频 ``load_s``（两 harness 命名不同，统一读取）；
-  - 分段计时（text_encode / denoise step / vae / 专家切换）首版 null，无值字段隐藏，不补 0。
+  - 分段计时与逐步耗时来自 bench_t2v 的 /ws 事件（timing_source=ws_events）：load_s / text_encode_s /
+    first_step_s / 高噪与低噪 denoise step p50·p95 / expert_switch_s / vae_decode_s / save_s；
+    取不到时为 null，报告展示 N/A，不补 0。
+  - 热启动校验：is_warm（load_s ≤ --warm-load-threshold 为热态），报告按档统计 热/冷/未知。
+  - 资源峰值取 monitor/metrics.jsonl 的极值（内存峰值、available 最低、swap 峰值与增量、compressor 峰值）。
+  - 预热条落在 <root>/prewarm/，不是 <dim>_<tier>/ 单元，天然不计入报告。
 """
 from __future__ import annotations
 
@@ -115,6 +120,62 @@ def _stressor_means(unit_dir: Path) -> Dict[str, Optional[float]]:
     return {"cpu_percent": _mean(cpu), "gpu_duty": _mean(gpu_duty), "bw_measured_gb_s": _mean(bw)}
 
 
+_SEG_FIELDS = ("load_s", "text_encode_s", "first_step_s",
+               "denoise_high_noise_s", "denoise_low_noise_s", "expert_switch_s",
+               "denoise_total_s", "vae_decode_s", "save_s",
+               "denoise_high_step_p50_s", "denoise_high_step_p95_s",
+               "denoise_low_step_p50_s", "denoise_low_step_p95_s",
+               "denoise_step_p50_s", "denoise_step_p95_s", "first_step_ratio")
+
+
+def _segment_means(ok_rows: List[Dict[str, Any]]) -> Dict[str, Optional[float]]:
+    out: Dict[str, Optional[float]] = {}
+    for k in _SEG_FIELDS:
+        vals = [float(r[k]) for r in ok_rows if _finite(r.get(k))]
+        out[k] = _mean(vals) if vals else None
+    return out
+
+
+def _warm_stats(ok_rows: List[Dict[str, Any]]) -> Dict[str, Any]:
+    warm = sum(1 for r in ok_rows if r.get("is_warm") is True)
+    cold = sum(1 for r in ok_rows if r.get("is_warm") is False)
+    unknown = len(ok_rows) - warm - cold
+    loads = [float(r["load_s"]) for r in ok_rows if _finite(r.get("load_s"))]
+    sources = sorted({str(r.get("timing_source")) for r in ok_rows if r.get("timing_source")})
+    return {
+        "n_warm": warm, "n_cold": cold, "n_unknown": unknown,
+        "load_max": max(loads) if loads else None,
+        "timing_sources": sources,
+    }
+
+
+def _monitor_peaks(mdir: Path) -> Dict[str, Optional[float]]:
+    rows = read_jsonl(mdir / "metrics.jsonl")
+    mem_max: List[float] = []
+    avail_min: List[float] = []
+    comp_max: List[float] = []
+    swap_series: List[float] = []
+    for r in rows:
+        m = r.get("memory") or {}
+        sw = r.get("swap") or {}
+        if _finite(m.get("used_gib_approx")):
+            mem_max.append(float(m["used_gib_approx"]))
+        if _finite(m.get("available_gib_approx")):
+            avail_min.append(float(m["available_gib_approx"]))
+        if _finite(m.get("compressor_stored_gib")):
+            comp_max.append(float(m["compressor_stored_gib"]))
+        if _finite(sw.get("used_mib")):
+            swap_series.append(float(sw["used_mib"]))
+    return {
+        "mem_used_gib_max": max(mem_max) if mem_max else None,
+        "available_gib_min": min(avail_min) if avail_min else None,
+        "swap_used_mib_max": max(swap_series) if swap_series else None,
+        "swap_delta_mib": (round(max(swap_series) - swap_series[0], 1)
+                           if len(swap_series) >= 2 else None),
+        "compressor_stored_gib_max": max(comp_max) if comp_max else None,
+    }
+
+
 def collect_unit(unit_dir: Path, meta: Dict[str, Dict[str, Any]]) -> Optional[Dict[str, Any]]:
     name = unit_dir.name
     parts = name.split("_")
@@ -147,6 +208,9 @@ def collect_unit(unit_dir: Path, meta: Dict[str, Dict[str, Any]]) -> Optional[Di
         "items_per_min": (60.0 / e2e) if _finite(e2e) and float(e2e) > 0 else None,
         "errors": sorted({str(r.get("error"))[:80] for r in fail})[:5],
         "monitor": _monitor_means(unit_dir / "monitor"),
+        "peaks": _monitor_peaks(unit_dir / "monitor"),
+        "segments": _segment_means(ok),
+        "warm": _warm_stats(ok),
         "stressor": _stressor_means(unit_dir),
     }
 
@@ -237,7 +301,9 @@ def build_html(units: List[Dict[str, Any]], task: str, run_id: str, out_html: Pa
         )
 
     # 资源监控表
-    mon_head = ("<tr><th>单元</th><th>CPU used%</th><th>内存已用 (GiB)</th><th>内存占比</th>"
+    mon_head = ("<tr><th>单元</th><th>CPU used%</th><th>内存已用均值 (GiB)</th><th>内存占比</th>"
+                "<th>内存峰值 (GiB)</th><th>available 最低 (GiB)</th><th>swap 峰值 (MiB)</th>"
+                "<th>Δswap (MiB)</th><th>compressor 峰值 (GiB)</th>"
                 "<th>GPU 占用%</th><th>stressor 达成</th></tr>")
     mon_rows = []
     for u in sorted(units, key=lambda x: (ORDER[x["resource"]], x["tier"])):
@@ -252,11 +318,37 @@ def build_html(units: List[Dict[str, Any]], task: str, run_id: str, out_html: Pa
             achieved = f"{st['bw_measured_gb_s']:.0f} GB/s"
         elif u["resource"] == "baseline":
             achieved = "无压测"
+        pk = u["peaks"]
         mon_rows.append(
             f"<tr><td>{u['name']}</td><td>{_f(mon['cpu_used_pct'], 1)}</td>"
             f"<td>{_f(mon['mem_used_gib'], 1)}</td><td>{_f(mon['mem_used_pct'], 1)}%</td>"
+            f"<td>{_f(pk['mem_used_gib_max'], 1)}</td><td>{_f(pk['available_gib_min'], 1)}</td>"
+            f"<td>{_f(pk['swap_used_mib_max'], 0)}</td><td>{_f(pk['swap_delta_mib'], 0)}</td>"
+            f"<td>{_f(pk['compressor_stored_gib_max'], 1)}</td>"
             f"<td>{_f(mon['gpu_usage_pct'], 1)}</td><td>{_esc(achieved)}</td></tr>"
         )
+
+    seg_head = ("<tr><th>单元</th><th>load_s</th><th>text_encode_s</th><th>first_step_s</th>"
+                "<th>首步/稳态</th>"
+                "<th>高噪 step p50/p95 (s)</th><th>低噪 step p50/p95 (s)</th>"
+                "<th>专家切换 (s)</th><th>VAE 解码 (s)</th><th>编码落盘 (s)</th>"
+                "<th>热启动校验</th><th>计时来源</th></tr>")
+    seg_rows = []
+    for u in sorted(units, key=lambda x: (ORDER[x["resource"]], x["tier"])):
+        sg = u["segments"]
+        w = u["warm"]
+        warm_txt = f"热 {w['n_warm']} / 冷 {w['n_cold']} / 未知 {w['n_unknown']}"
+        src = ", ".join(w["timing_sources"]) if w["timing_sources"] else "—"
+        seg_rows.append(
+            f"<tr><td>{u['name']}</td><td>{_f(sg['load_s'])}</td><td>{_f(sg['text_encode_s'])}</td>"
+            f"<td>{_f(sg['first_step_s'])}</td><td>{_f(sg['first_step_ratio'])}</td>"
+            f"<td>{_f(sg['denoise_high_step_p50_s'])} / {_f(sg['denoise_high_step_p95_s'])}</td>"
+            f"<td>{_f(sg['denoise_low_step_p50_s'])} / {_f(sg['denoise_low_step_p95_s'])}</td>"
+            f"<td>{_f(sg['expert_switch_s'])}</td><td>{_f(sg['vae_decode_s'])}</td>"
+            f"<td>{_f(sg['save_s'])}</td><td>{_esc(warm_txt)}</td><td>{_esc(src)}</td></tr>"
+        )
+    n_cold_total = sum(u["warm"]["n_cold"] for u in units)
+    n_unknown_total = sum(u["warm"]["n_unknown"] for u in units)
 
     body = f"""
 <div class="wrap">
@@ -269,7 +361,7 @@ def build_html(units: List[Dict[str, Any]], task: str, run_id: str, out_html: Pa
 <section>
 <h2>一、评测概览</h2>
 <div class="card-grid">{cards}</div>
-<div class="callout info"><b>数据口径：</b>端到端耗时 = 该档全部成功记录的 <code>end_to_end_s</code> 均值；加载耗时生图取 <code>model_load_s</code>、生视频取 <code>load_s</code>；条/分钟 = 60 / 端到端均值（单并发，一条 = 一张图 / 一条视频）。分段计时（text_encode / denoise step / vae / 专家切换）首版为 null，无值字段不展示。</div>
+<div class="callout info"><b>数据口径：</b>端到端耗时 = 该档全部成功记录的 <code>end_to_end_s</code> 均值；加载耗时生图取 <code>model_load_s</code>、生视频取 <code>load_s</code>；条/分钟 = 60 / 端到端均值（单并发，一条 = 一张图 / 一条视频）。分段计时与逐步耗时来自 <code>/ws</code> 事件（<code>timing_source=ws_events</code>），取不到时显示 N/A，不补 0。预热条落在 <code>prewarm/</code>，不计入任何档位。</div>
 </section>
 
 <section>
@@ -281,14 +373,21 @@ def build_html(units: List[Dict[str, Any]], task: str, run_id: str, out_html: Pa
 </section>
 
 <section>
-<h2>三、资源监控（每档均值）</h2>
-<div class="table-wrap"><table>{mon_head}{''.join(mon_rows)}</table></div>
-<div class="callout warn"><b>说明：</b>stressor 达成值为该档 stressor_status.jsonl 的均值；GPU/带宽档位表示压测 duty 强度，不是模型实时利用率。内存 / swap 与模型常驻占用的因果拆分需另备模型加载前基线，缺失时保持保守结论。</div>
+<h2>三、分段计时与热启动校验（主指标）</h2>
+<p class="muted">分段与逐步耗时来自 ComfyUI <code>/ws</code> 的 executing / progress 事件；<code>first_step_s</code> 对应文本线的 prefill 侧，<code>denoise_*_step_p50/p95</code> 对应 decode 侧。</p>
+<div class="table-wrap"><table>{seg_head}{''.join(seg_rows)}</table></div>
+<div class="callout {'warn' if (n_cold_total or n_unknown_total) else 'info'}"><b>热启动校验（双判据）：</b>loader 节点一定会执行且<b>不含权重真正载入</b>（权重在首个采样步内载入），因此同时看 <code>load_s ≤ --warm-load-threshold</code> 与 <code>first_step_s / 高噪 step p50 ≤ --warm-first-step-ratio</code>（首步/稳态列）。本轮含冷启动代价（非热态）记录 {n_cold_total} 条、未知 {n_unknown_total} 条；非热态档位的 e2e 与吞吐不可与其余档位直接比较，需扣除冷启动代价或重跑。</div>
 </section>
 
 <section>
-<h2>四、结论与注意事项</h2>
-<div class="callout info"><b>样本量限制：</b>本轮共 {total} 题（{len(units)} 档位单元），单并发 batch=1；档位结论以端到端耗时趋势为主，分段计时与质量评分需在 harness 补齐字段后回填。</div>
+<h2>四、资源监控（均值 + 峰值）</h2>
+<div class="table-wrap"><table>{mon_head}{''.join(mon_rows)}</table></div>
+<div class="callout warn"><b>说明：</b>stressor 达成值为该档 stressor_status.jsonl 的均值；GPU/带宽档位表示压测 duty 强度，不是模型实时利用率。峰值为 monitor/metrics.jsonl 的极值（内存峰值、available 最低、swap 峰值与增量、compressor 峰值）。内存 / swap 与模型常驻占用的因果拆分需另备模型加载前基线，缺失时保持保守结论。</div>
+</section>
+
+<section>
+<h2>五、结论与注意事项</h2>
+<div class="callout info"><b>样本量限制：</b>本轮共 {total} 题（{len(units)} 档位单元），单并发 batch=1；档位结论以端到端耗时趋势与分段计时为主。</div>
 <div class="callout info"><b>失败样本：</b>共 {total_fail} 条失败，明细见档位表错误摘要列；失败/超时显式记录，不静默丢弃。</div>
 </section>
 

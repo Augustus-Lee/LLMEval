@@ -5,15 +5,20 @@
 workflow 占位符填充（含转义/单趟替换）、workflow 校验、history 输出遍历与视频过滤、
 逐节点分段计时还原、预热/重试/队列前置检查、--dry-run 路径。
 """
+import base64
 import contextlib
 import hashlib
 import io
 import json
 import os
 import re
+import socket
+import struct
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 import unittest
 from unittest import mock
 
@@ -27,13 +32,17 @@ from tools.bench_t2i import (  # noqa: E402
 )
 from tools.bench_t2v import (  # noqa: E402
     ComfyClient,
+    MiniWebSocket,
     _iter_output_files,
     build_mapping,
     fill_workflow,
     load_manifest as t2v_load_manifest,
     main as t2v_main,
     node_timings,
+    segments_from_events,
     segments_from_timings,
+    step_timings_from_events,
+    timings_from_events,
     validate_workflow,
 )
 
@@ -445,7 +454,7 @@ class TestT2vMain(unittest.TestCase):
             rc = t2v_main(["--manifest", path, "--out", os.path.join(d, "bench"), "--dry-run"])
         self.assertEqual(rc, 0)
         self.assertIn("t2v_01", out.getvalue())
-        self.assertIn("split_step=35", out.getvalue())
+        self.assertIn("split_step=18", out.getvalue())
 
     def test_main_missing_workflow_returns_1(self):
         # 未提供 --workflow 时（非 dry-run）应返回 1，不访问 ComfyUI。
@@ -489,7 +498,7 @@ class TestT2vMain(unittest.TestCase):
         self.assertEqual(rec["end_to_end_s"], 12.5)
         self.assertEqual(rec["warmup_e2e_s"], 12.5)
         self.assertEqual(rec["cold_minus_warm_s"], 0.0)
-        self.assertEqual(rec["split_step"], 35)
+        self.assertEqual(rec["split_step"], 18)
         self.assertEqual(rec["quantization"], "Q4_K_M")
         with open(os.path.join(out_dir, "runtime.json"), encoding="utf-8") as f:
             rt = json.load(f)
@@ -608,3 +617,212 @@ class TestSweepScripts(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def _ev(recv, typ, data):
+    return {"recv": recv, "type": typ, "data": data}
+
+
+def _server_frame(opcode, payload=b""):
+    """服务端 → 客户端帧（不掩码）。"""
+    header = bytearray([0x80 | opcode])
+    n = len(payload)
+    if n < 126:
+        header.append(n)
+    elif n < 65536:
+        header.append(126)
+        header.extend(struct.pack(">H", n))
+    else:
+        header.append(127)
+        header.extend(struct.pack(">Q", n))
+    return bytes(header) + payload
+
+
+class _FakeWSServer(threading.Thread):
+    """最小 WebSocket 服务端：握手后按序发送给定帧。"""
+
+    def __init__(self, frames):
+        super().__init__(daemon=True)
+        self.frames = frames
+        self.sock = socket.socket()
+        self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        self.sock.bind(("127.0.0.1", 0))
+        self.sock.listen(1)
+        self.port = self.sock.getsockname()[1]
+        self.received = bytearray()
+
+    def run(self):
+        conn, _ = self.sock.accept()
+        self.sock.close()                     # 监听套接字用完即关，避免 ResourceWarning
+        buf = b""
+        while b"\r\n\r\n" not in buf:
+            chunk = conn.recv(4096)
+            if not chunk:
+                return
+            buf += chunk
+        m = re.search(rb"Sec-WebSocket-Key: (.+)\r\n", buf)
+        key = m.group(1).decode("ascii")
+        accept = base64.b64encode(hashlib.sha1(
+            (key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode("ascii")).digest()).decode("ascii")
+        conn.sendall(("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n"
+                      "Connection: Upgrade\r\n"
+                      f"Sec-WebSocket-Accept: {accept}\r\n\r\n").encode("ascii"))
+        for opcode, payload in self.frames:
+            conn.sendall(_server_frame(opcode, payload))
+        conn.settimeout(2.0)
+        try:
+            self.received = bytearray(conn.recv(4096))
+        except OSError:
+            pass
+        conn.close()
+
+
+class TestT2vWebSocket(unittest.TestCase):
+    def test_ws_collects_text_events_and_pongs(self):
+        import struct as _struct  # noqa: F401  (仅确保模块可用)
+        frames = [
+            (0x1, json.dumps({"type": "executing", "data": {"node": "1", "prompt_id": "p"}}).encode()),
+            (0x9, b"ping-payload"),
+            (0x2, b"\x00\x00\x00\x01binary-preview"),
+            (0x1, json.dumps({"type": "progress",
+                              "data": {"node": "8", "value": 1, "max": 3, "prompt_id": "p"}}).encode()),
+            (0x1, json.dumps({"type": "execution_success", "data": {"prompt_id": "p"}}).encode()),
+        ]
+        srv = _FakeWSServer(frames)
+        srv.start()
+        ws = MiniWebSocket(f"http://127.0.0.1:{srv.port}", "cid").start()
+        try:
+            deadline = time.time() + 5.0
+            while time.time() < deadline and len(ws.snapshot()) < 3:
+                time.sleep(0.05)
+            events = ws.snapshot()
+        finally:
+            ws.close()
+            srv.join(timeout=3.0)
+        self.assertEqual([e["type"] for e in events], ["executing", "progress", "execution_success"])
+        self.assertEqual(events[0]["data"]["node"], "1")
+        self.assertIsNone(ws.error)
+        # 客户端必须对 ping 回 pong（opcode 0xA）
+        self.assertTrue(srv.received, "未收到客户端帧（应为 pong）")
+        self.assertEqual(srv.received[0] & 0x0F, 0xA)
+
+
+class TestT2vEventTimings(unittest.TestCase):
+    def _events(self, base=1000.0):
+        return [
+            _ev(base + 0.0, "execution_start", {"prompt_id": "p"}),
+            _ev(base + 0.1, "executing", {"node": "1", "prompt_id": "p"}),      # loader 0.5
+            _ev(base + 0.6, "executing", {"node": "5", "prompt_id": "p"}),      # text encode 1.0
+            _ev(base + 1.6, "executing", {"node": "8", "prompt_id": "p"}),      # high noise 5.0
+            _ev(base + 2.6, "progress", {"node": "8", "value": 1, "max": 3, "prompt_id": "p"}),
+            _ev(base + 4.6, "progress", {"node": "8", "value": 2, "max": 3, "prompt_id": "p"}),
+            _ev(base + 6.6, "progress", {"node": "8", "value": 3, "max": 3, "prompt_id": "p"}),
+            _ev(base + 6.6, "executing", {"node": "9", "prompt_id": "p"}),      # low noise 3.0
+            _ev(base + 7.6, "progress", {"node": "9", "value": 1, "max": 2, "prompt_id": "p"}),
+            _ev(base + 9.6, "progress", {"node": "9", "value": 2, "max": 2, "prompt_id": "p"}),
+            _ev(base + 9.6, "executing", {"node": "10", "prompt_id": "p"}),     # vae 2.0
+            _ev(base + 11.6, "executing", {"node": "11", "prompt_id": "p"}),    # save 1.0
+            _ev(base + 12.6, "execution_success", {"prompt_id": "p"}),
+            _ev(base + 3.0, "executing", {"node": "99", "prompt_id": "other"}),  # 必须被过滤
+        ]
+
+    def test_timings_from_events_filters_other_prompt(self):
+        t = timings_from_events(self._events(), "p", submit_epoch=1000.0)
+        self.assertEqual([x["node"] for x in t], ["1", "5", "8", "9", "10", "11"])
+        self.assertAlmostEqual(t[0]["dur_s"], 0.5)
+        self.assertAlmostEqual(t[2]["dur_s"], 5.0)
+        self.assertAlmostEqual(t[2]["start_offset_s"], 1.6)
+        self.assertEqual(timings_from_events([], "p", 1000.0), [])
+
+    def test_step_timings_from_events(self):
+        evs = self._events()
+        t = timings_from_events(evs, "p", 1000.0)
+        starts = {x["node"]: 1000.0 + x["start_offset_s"] for x in t}
+        steps = step_timings_from_events(evs, "p", starts)
+        self.assertEqual(steps["8"], [1.0, 2.0, 2.0])
+        self.assertEqual(steps["9"], [1.0, 2.0])
+        self.assertNotIn("99", steps)
+
+    def test_segments_from_events(self):
+        wf = fill_workflow(MINI_TPL, build_mapping(MINI_PARAMS, "a car", 42))[0]
+        evs = self._events()
+        segs = segments_from_events(evs, "p", 1000.0, wf, MINI_PARAMS,
+                                    warm_load_threshold_s=5.0)
+        self.assertEqual(segs["segment_source"], "ws_events")
+        self.assertEqual(segs["timing_source"], "ws_events")
+        self.assertAlmostEqual(segs["load_s"], 0.5)
+        self.assertAlmostEqual(segs["text_encode_s"], 1.0)
+        self.assertAlmostEqual(segs["denoise_high_noise_s"], 5.0)
+        self.assertAlmostEqual(segs["denoise_low_noise_s"], 3.0)
+        self.assertAlmostEqual(segs["expert_switch_s"], 0.0)
+        self.assertAlmostEqual(segs["denoise_total_s"], 8.0)
+        self.assertAlmostEqual(segs["vae_decode_s"], 2.0)
+        self.assertAlmostEqual(segs["save_s"], 1.0)
+        # 逐步耗时（prefill 侧 first_step_s + decode 侧 p50/p95）
+        self.assertAlmostEqual(segs["first_step_s"], 1.0)
+        self.assertAlmostEqual(segs["denoise_high_step_p50_s"], 2.0)
+        self.assertAlmostEqual(segs["denoise_low_step_p50_s"], 1.5)
+        self.assertAlmostEqual(segs["denoise_step_p50_s"], 2.0)
+        self.assertAlmostEqual(segs["denoise_step_p95_s"], 2.0)
+        # 热启动校验：loader 节点存在但耗时 0.5s < 阈值 → 热态
+        self.assertEqual(segs["loader_node_count"], 1)
+        self.assertTrue(segs["is_warm"])
+        self.assertEqual(segs["warm_load_threshold_s"], 5.0)
+        self.assertEqual(segs["warm_first_step_ratio"], 1.5)
+        self.assertAlmostEqual(segs["first_step_ratio"], 0.5)   # 首步 1.0 / 高噪 p50 2.0
+        self.assertEqual(segs["ws_event_count"], len(evs))
+
+    def test_is_warm_false_when_load_exceeds_threshold(self):
+        wf = fill_workflow(MINI_TPL, build_mapping(MINI_PARAMS, "a car", 42))[0]
+        segs = segments_from_events(self._events(), "p", 1000.0, wf, MINI_PARAMS,
+                                    warm_load_threshold_s=0.1)
+        self.assertFalse(segs["is_warm"])
+
+    def test_is_warm_false_when_first_step_inflated(self):
+        """loader 耗时正常但首步明显膨胀（冷启动/权重载入）→ 判为非热态。"""
+        wf = fill_workflow(MINI_TPL, build_mapping(MINI_PARAMS, "a car", 42))[0]
+        base = 1000.0
+        evs = [
+            _ev(base + 0.1, "executing", {"node": "1", "prompt_id": "p"}),      # loader 0.5
+            _ev(base + 0.6, "executing", {"node": "5", "prompt_id": "p"}),
+            _ev(base + 1.6, "executing", {"node": "8", "prompt_id": "p"}),      # high noise
+            _ev(base + 7.6, "progress", {"node": "8", "value": 1, "max": 3, "prompt_id": "p"}),   # 首步 6.0
+            _ev(base + 8.6, "progress", {"node": "8", "value": 2, "max": 3, "prompt_id": "p"}),   # 1.0
+            _ev(base + 9.6, "progress", {"node": "8", "value": 3, "max": 3, "prompt_id": "p"}),   # 1.0
+            _ev(base + 9.6, "executing", {"node": "9", "prompt_id": "p"}),
+            _ev(base + 10.6, "execution_success", {"prompt_id": "p"}),
+        ]
+        segs = segments_from_events(evs, "p", base, wf, MINI_PARAMS,
+                                    warm_load_threshold_s=5.0, warm_first_step_ratio=1.5)
+        self.assertAlmostEqual(segs["first_step_s"], 6.0)
+        self.assertAlmostEqual(segs["first_step_ratio"], 6.0)     # 6.0 / p50(1.0)
+        self.assertFalse(segs["is_warm"])
+
+    def test_segments_from_events_empty(self):
+        wf = fill_workflow(MINI_TPL, build_mapping(MINI_PARAMS, "a car", 42))[0]
+        segs = segments_from_events([], "p", 1000.0, wf, MINI_PARAMS)
+        self.assertIsNone(segs["timing_source"])
+        self.assertIsNone(segs["load_s"])
+        self.assertIsNone(segs["first_step_s"])
+        self.assertIsNone(segs["first_step_ratio"])
+        self.assertIsNone(segs["is_warm"])
+        self.assertEqual(segs["loader_node_count"], 0)
+
+    def test_node_timings_accepts_two_tuple_messages(self):
+        hist = {"status": {"messages": [
+            ("execution_start", {"prompt_id": "p", "timestamp": 100000}),
+            ("executing", {"node": "1", "prompt_id": "p", "timestamp": 100500}),
+            ("executing", {"node": "5", "prompt_id": "p", "timestamp": 101000}),
+            ("execution_success", {"prompt_id": "p", "timestamp": 102000}),
+        ]}}
+        t = node_timings(hist, submit_epoch=100.0)
+        self.assertEqual([x["node"] for x in t], ["1", "5"])
+        self.assertAlmostEqual(t[0]["dur_s"], 0.5)
+        self.assertAlmostEqual(t[1]["dur_s"], 1.0)
+
+    def test_node_timings_empty_when_no_executing_events(self):
+        hist = {"status": {"messages": [
+            ("execution_start", {"prompt_id": "p", "timestamp": 100000}),
+            ("execution_success", {"prompt_id": "p", "timestamp": 102000}),
+        ]}}
+        self.assertEqual(node_timings(hist, submit_epoch=100.0), [])

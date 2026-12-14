@@ -89,7 +89,6 @@ EVAL_PIDS=""
 for pat in 'resource_stressor' 'monitor_machine' 'bench_t2v'; do
   for pid in $(pgrep -f "$pat" 2>/dev/null); do
     [ "$pid" = "$$" ] && continue
-    ps -o command= -p "$pid" 2>/dev/null | grep -q "powermetrics" && continue
     case " $EVAL_PIDS " in *" $pid "*) continue ;; esac
     EVAL_PIDS="$EVAL_PIDS $pid"
     log "清场(评测进程): PID=$pid CMD=$(ps -o command= -p "$pid" 2>/dev/null | cut -c1-140)"

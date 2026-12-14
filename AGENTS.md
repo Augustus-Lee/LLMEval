@@ -66,7 +66,7 @@
 | SSH alias | IP | 用户 | 硬件 | 常用工作目录 |
 |---|---|---|---|---|
 | `macmini-m5-jiuwen` | 192.168.3.5 | jiuwen | M5 Pro，20 核 GPU，64GB | `~/AA` |
-| `macmini` | 192.168.3.13 | synco | M5 Pro，20 核 GPU，64GB（18 核 CPU） | `~/AA` |
+| `macmini` | 192.168.3.4 | synco | M5 Pro，20 核 GPU，64GB（18 核 CPU） | `~/AA` |
 | `macmini-m4-admin` | 192.168.3.7 | admin | M4 Pro，14 CPU（10P+4E），20 核 GPU，64GB | `/Users/admin/AA` |
 
 > 2026-12-09 更新（jiuwen）：生图/生视频线使用新仓库 `~/LLMEval`（HEAD `6dc13ab`），文本线仍在 `~/AA`（`0301e2f`）；带宽校准曲线只存在于 `~/AA/results/bandwidth_calibration_clean.json`，用 `CALIBRATION_FILE` 绝对路径只读引用（勿复制覆盖）。

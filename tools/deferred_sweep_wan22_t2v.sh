@@ -1,0 +1,215 @@
+#!/bin/bash
+# 定时启动 Wan2.2-T2V-A14B 生视频资源竞争 sweep（ComfyUI-GGUF 版）
+#
+# 参考：tools/deferred_sweep_qwen38_flash_next.sh（文本线 splash 定时版）
+# 差异：推理服务从 splash 18082 改为 ComfyUI(8188)，sweep 脚本改为 tools/stress_sweep_t2v.sh。
+#
+# 目标机器（默认 jiuwen / macmini-m5-jiuwen）：
+#   仓库:      $HOME/LLMEval
+#   ComfyUI:   $HOME/comfyui-bench（独立目录 + venv）
+#   权重:      $HOME/Models/Wan2.2-T2V-A14B-GGUF
+#   校准曲线:  $HOME/AA/results/bandwidth_calibration_clean.json（机器级共享只读资产）
+#   powermetrics: 需用户手动 sudo powermetrics -o <PM_FILE>；本脚本永不触碰 powermetrics。
+#
+# 用法：
+#   bash tools/deferred_sweep_wan22_t2v.sh ["YYYY-MM-DD HH:MM:SS"]
+#   不传参数时使用下方 TARGET_DATETIME；环境变量可覆盖路径与 sweep 参数。
+#
+# 流程：等点 → 清场（ComfyUI 精确 PID + 残留 stressor/monitor/bench；powermetrics 不动）
+#       → preflight → 启动 ComfyUI(8188) → 等 /system_stats ready(≤300s)
+#       → 后台启动 stress_sweep_t2v.sh → 记录 PID 后 watcher 退出。
+set -uo pipefail
+
+# ---------------- 基础配置（全部可用环境变量覆盖）----------------
+TARGET_DATETIME="${1:-2026-12-15 00:00:00}"
+
+REPO="${REPO:-$HOME/LLMEval}"
+COMFY_DIR="${COMFY_DIR:-$HOME/comfyui-bench}"
+COMFY_PY="${COMFY_PY:-$COMFY_DIR/venv/bin/python}"
+COMFY_PID_FILE="${COMFY_PID_FILE:-$COMFY_DIR/comfy.pid}"
+PORT="${PORT:-8188}"
+COMFY_URL="${COMFY_URL:-http://127.0.0.1:${PORT}}"
+COMFYUI_URL="${COMFYUI_URL:-$COMFY_URL}"
+COMFY_ARGS="${COMFY_ARGS:---fast-disk --cache-none}"
+
+MODEL_NAME="${MODEL_NAME:-Wan2.2-T2V-A14B}"
+ARTIFACT_ROOT="${ARTIFACT_ROOT:-$REPO/results/$MODEL_NAME}"
+MANIFEST="${MANIFEST:-$REPO/results/t2v_fixed1_v2.jsonl}"
+WORKFLOW="${WORKFLOW:-$REPO/tools/workflows/wan22_t2v_a14b_gguf_api.json}"
+CALIBRATION_FILE="${CALIBRATION_FILE:-$HOME/AA/results/bandwidth_calibration_clean.json}"
+PM_FILE="${PM_FILE:-$ARTIFACT_ROOT/powermetrics_wan22_t2v.txt}"
+MODELS_ROOT="${MODELS_ROOT:-$HOME/Models/Wan2.2-T2V-A14B-GGUF}"
+
+# sweep 参数透传（13 档全量默认；可环境变量覆盖）
+SWEEP_MODE="${SWEEP_MODE:-full}"
+QUANT="${QUANT:-Q4_K_M}"
+RESOLUTION="${RESOLUTION:-480p}"
+FRAMES="${FRAMES:-33}"
+FPS="${FPS:-16}"
+STEPS="${STEPS:-20}"
+BATCH="${BATCH:-1}"
+CFG_HIGH="${CFG_HIGH:-4.0}"
+CFG_LOW="${CFG_LOW:-3.0}"
+SHIFT="${SHIFT:-12.0}"
+BOUNDARY="${BOUNDARY:-0.875}"
+SAMPLER="${SAMPLER:-uni_pc}"
+SCHEDULER="${SCHEDULER:-simple}"
+WARMUP="${WARMUP:-0}"
+PREWARM="${PREWARM:-1}"
+PREWARM_STEPS="${PREWARM_STEPS:-10}"
+RETRIES="${RETRIES:-0}"
+EXPECT_N="${EXPECT_N:-1}"
+MONITOR_DURATION="${MONITOR_DURATION:-14400}"
+COOLDOWN_S="${COOLDOWN_S:-60}"
+STOP_ON_FAIL="${STOP_ON_FAIL:-0}"
+CLEAR_QUEUE="${CLEAR_QUEUE:-0}"
+FREE_AFTER="${FREE_AFTER:-0}"
+HASH_WEIGHTS="${HASH_WEIGHTS:-0}"
+
+mkdir -p "$ARTIFACT_ROOT"
+LOG="$ARTIFACT_ROOT/deferred_run_$(date +%Y%m%d_%H%M%S).log"
+
+TARGET_EPOCH=$(date -j -f "%Y-%m-%d %H:%M:%S" "$TARGET_DATETIME" +%s 2>/dev/null || {
+  echo "[deferred] ERROR: 无法解析目标时间: $TARGET_DATETIME（格式 YYYY-MM-DD HH:MM:SS）" >&2
+  exit 1
+})
+
+log(){ echo "[$(date '+%F %T')] $*" | tee -a "$LOG"; }
+
+log "=== watcher 启动 PID=$$ 目标时间 $TARGET_DATETIME ==="
+log "[deferred] repo=$REPO comfy_dir=$COMFY_DIR comfy_py=$COMFY_PY port=$PORT sweep_mode=$SWEEP_MODE"
+
+# ---------------- 1) 等到点 ----------------
+while [ "$(date +%s)" -lt "$TARGET_EPOCH" ]; do sleep 30; done
+log "到点，开始执行"
+
+# ---------------- 2) 清场 ----------------
+# 2.1 残留评测进程：resource_stressor / monitor_machine / bench_t2v
+EVAL_PIDS=""
+for pat in 'resource_stressor' 'monitor_machine' 'bench_t2v'; do
+  for pid in $(pgrep -f "$pat" 2>/dev/null); do
+    [ "$pid" = "$$" ] && continue
+    ps -o command= -p "$pid" 2>/dev/null | grep -q "powermetrics" && continue
+    case " $EVAL_PIDS " in *" $pid "*) continue ;; esac
+    EVAL_PIDS="$EVAL_PIDS $pid"
+    log "清场(评测进程): PID=$pid CMD=$(ps -o command= -p "$pid" 2>/dev/null | cut -c1-140)"
+  done
+done
+
+# 2.2 ComfyUI：优先用 comfy.pid 精确停；无 pid 文件时才按“本机 8188 main.py”兜底
+COMFY_PIDS=""
+if [ -s "$COMFY_PID_FILE" ]; then
+  _cpid=$(tr -d '[:space:]' < "$COMFY_PID_FILE")
+  if [ -n "$_cpid" ] && kill -0 "$_cpid" 2>/dev/null; then
+    COMFY_PIDS=" $_cpid"
+    log "清场(ComfyUI, comfy.pid): PID=$_cpid CMD=$(ps -o command= -p "$_cpid" 2>/dev/null | cut -c1-140)"
+  fi
+else
+  for pid in $(pgrep -f "main.py --listen 127.0.0.1 --port ${PORT}" 2>/dev/null); do
+    [ "$pid" = "$$" ] && continue
+    case " $COMFY_PIDS " in *" $pid "*) continue ;; esac
+    COMFY_PIDS="$COMFY_PIDS $pid"
+    log "清场(ComfyUI, 兜底匹配): PID=$pid CMD=$(ps -o command= -p "$pid" 2>/dev/null | cut -c1-140)"
+  done
+fi
+
+ALL_PIDS="$EVAL_PIDS$COMFY_PIDS"
+if [ -z "$ALL_PIDS" ]; then
+  log "清场: 无匹配进程，跳过"
+else
+  for pid in $ALL_PIDS; do kill "$pid" 2>/dev/null; done
+  log "已发送 SIGTERM 到:${ALL_PIDS}，等待 15s"
+  sleep 15
+  for pid in $ALL_PIDS; do
+    if kill -0 "$pid" 2>/dev/null; then
+      log "清场: PID=$pid TERM 未退出，升级 SIGKILL"
+      kill -9 "$pid" 2>/dev/null
+    fi
+  done
+  sleep 5
+  log "清场完成，复查残留:"
+  pgrep -afil "resource_stressor|monitor_machine|bench_t2v|main.py --listen 127.0.0.1 --port ${PORT}" 2>/dev/null | grep -v powermetrics | tee -a "$LOG" || log "  无残留"
+fi
+
+# ---------------- 3) preflight ----------------
+ok=1
+[ -d "$REPO" ] || { log "ERROR: 仓库不存在: $REPO"; ok=0; }
+[ -x "$COMFY_PY" ] || { log "ERROR: ComfyUI venv python 不存在或不可执行: $COMFY_PY"; ok=0; }
+[ -f "$MANIFEST" ] || { log "ERROR: 固定清单缺失: $MANIFEST"; ok=0; }
+[ -f "$WORKFLOW" ] || { log "ERROR: workflow 模板缺失: $WORKFLOW"; ok=0; }
+[ -s "$CALIBRATION_FILE" ] || { log "ERROR: 带宽校准曲线缺失: $CALIBRATION_FILE"; ok=0; }
+[ -d "$MODELS_ROOT" ] || { log "ERROR: 模型权重目录缺失: $MODELS_ROOT"; ok=0; }
+[ -f "$REPO/tools/stress_sweep_t2v.sh" ] || { log "ERROR: sweep 脚本缺失: $REPO/tools/stress_sweep_t2v.sh"; ok=0; }
+for f in bench_t2v.py monitor_machine.py resource_stressor.py snapshot_t2v_env.py; do
+  [ -f "$REPO/tools/$f" ] || { log "ERROR: 仓库缺 tools/$f"; ok=0; }
+done
+
+if [ -f "$MANIFEST" ]; then
+  n=$(awk 'NF{c++} END{print c+0}' "$MANIFEST")
+  [ "$n" = "$EXPECT_N" ] || { log "ERROR: 清单非空行数 $n != 期望 $EXPECT_N"; ok=0; }
+fi
+
+if lsof -nP -iTCP:"$PORT" -sTCP:LISTEN >/dev/null 2>&1; then
+  log "ERROR: 端口 $PORT 仍被占用（清场失败或另有服务）"
+  lsof -nP -iTCP:"$PORT" -sTCP:LISTEN | tee -a "$LOG"
+  ok=0
+fi
+
+if [ ! -f "$PM_FILE" ]; then
+  log "WARN: powermetrics 输出不存在($PM_FILE)——你尚未按 SOP 路径重启 powermetrics 的话，GPU 指标将缺失（不阻断）"
+else
+  pm_age=$(( $(date +%s) - $(stat -f %m "$PM_FILE" 2>/dev/null || echo 0) ))
+  [ "$pm_age" -gt 120 ] && log "WARN: powermetrics 文件已 ${pm_age}s 未更新，可能已停"
+fi
+
+if [ "$ok" != "1" ]; then
+  log "preflight 未通过，终止（不启动 ComfyUI/sweep）"
+  exit 1
+fi
+log "preflight 通过"
+
+# ---------------- 4) 启动 ComfyUI ----------------
+TS=$(date +%Y%m%d_%H%M%S)
+COMFY_LOG="$COMFY_DIR/comfy_deferred_$TS.log"
+cd "$COMFY_DIR" || { log "ERROR: 无法进入 $COMFY_DIR"; exit 1; }
+# shellcheck disable=SC2086
+nohup "$COMFY_PY" main.py --listen 127.0.0.1 --port "$PORT" $COMFY_ARGS \
+  > "$COMFY_LOG" 2>&1 < /dev/null &
+COMFY_PID=$!
+echo "$COMFY_PID" > "$COMFY_PID_FILE"
+log "ComfyUI 已启动 PID=${COMFY_PID}，轮询 /system_stats（最长 300s）"
+
+ready=0
+for i in $(seq 1 60); do
+  if curl -fsS -m 3 "$COMFY_URL/system_stats" >/dev/null 2>&1; then ready=1; break; fi
+  if ! kill -0 "$COMFY_PID" 2>/dev/null; then
+    log "ERROR: ComfyUI 进程已死亡，终止"
+    tail -n 40 "$COMFY_LOG" | tee -a "$LOG"
+    exit 1
+  fi
+  sleep 5
+done
+if [ "$ready" != "1" ]; then
+  log "ERROR: ComfyUI 300s 未就绪，终止（现场保留待查）"
+  tail -n 40 "$COMFY_LOG" | tee -a "$LOG"
+  exit 1
+fi
+log "ComfyUI READY（约 $((i*5))s）"
+
+# ---------------- 5) 启动 sweep（后台，自管理各档） ----------------
+cd "$REPO" || exit 1
+SWEEP_LOG="$ARTIFACT_ROOT/stress_sweep_run_$TS.log"
+export REPO PORT COMFYUI_URL ARTIFACT_ROOT MODEL_NAME MANIFEST WORKFLOW CALIBRATION_FILE PM_FILE MODELS_ROOT
+export SWEEP_MODE QUANT RESOLUTION FRAMES FPS STEPS BATCH CFG_HIGH CFG_LOW SHIFT BOUNDARY SAMPLER SCHEDULER
+export WARMUP PREWARM PREWARM_STEPS RETRIES EXPECT_N MONITOR_DURATION COOLDOWN_S STOP_ON_FAIL CLEAR_QUEUE FREE_AFTER HASH_WEIGHTS
+nohup bash tools/stress_sweep_t2v.sh > "$SWEEP_LOG" 2>&1 < /dev/null &
+SWEEP_PID=$!
+echo "$SWEEP_PID" > "$ARTIFACT_ROOT/stress_sweep.pid"
+sleep 10
+if kill -0 "$SWEEP_PID" 2>/dev/null; then
+  log "sweep 已启动 PID=${SWEEP_PID}（启动日志: $SWEEP_LOG）"
+else
+  log "ERROR: sweep 启动后 10s 内退出，请检查 $SWEEP_LOG"
+  tail -n 40 "$SWEEP_LOG" | tee -a "$LOG"
+fi
+log "=== watcher 结束（sweep 后台自行运行，预计数小时）==="

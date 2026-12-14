@@ -70,7 +70,7 @@ mkdir -p "$ARTIFACT_ROOT"
 LOG="$ARTIFACT_ROOT/deferred_run_$(date +%Y%m%d_%H%M%S).log"
 
 TARGET_EPOCH=$(date -j -f "%Y-%m-%d %H:%M:%S" "$TARGET_DATETIME" +%s 2>/dev/null || {
-  echo "[deferred] ERROR: 无法解析目标时间: $TARGET_DATETIME（格式 YYYY-MM-DD HH:MM:SS）" >&2
+  echo "[deferred] ERROR: 无法解析目标时间: ${TARGET_DATETIME}（格式 YYYY-MM-DD HH:MM:SS）" >&2
   exit 1
 })
 
@@ -207,7 +207,7 @@ SWEEP_PID=$!
 echo "$SWEEP_PID" > "$ARTIFACT_ROOT/stress_sweep.pid"
 sleep 10
 if kill -0 "$SWEEP_PID" 2>/dev/null; then
-  log "sweep 已启动 PID=${SWEEP_PID}（启动日志: $SWEEP_LOG）"
+  log "sweep 已启动 PID=${SWEEP_PID}（启动日志: ${SWEEP_LOG}）"
 else
   log "ERROR: sweep 启动后 10s 内退出，请检查 $SWEEP_LOG"
   tail -n 40 "$SWEEP_LOG" | tee -a "$LOG"

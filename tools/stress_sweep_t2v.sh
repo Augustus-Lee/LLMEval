@@ -21,10 +21,17 @@
 # 每档：前置检查 → 起单维度 stressor → 起 monitor + bench → bench 跑完退出 → 停 stressor/monitor
 #       → 记录 sysmem 快照 → 冷却 → 判定该档成功/失败。
 #
-# 热启动口径（PREWARM=1，默认开）：sweep 前先跑 1 条**不计入任何档位**的预热条（落 $OUT/prewarm/，
-# 步数可用 PREWARM_STEPS 调小，权重载入与步数无关），把 26GB 权重载入并热身 MPS 内核；
+# 热启动口径（PREWARM=1，默认开）：sweep 前先跑 1 条**不计入任何档位**的预热条（落 $OUT/prewarm/），
+# 预热条与正式档**完全同参**（共用 run_bench：步数/采样参数/warmup/retries/队列与释放开关都一致；
+# 不再提供单独调小步数的 PREWARM_STEPS），把 26GB 权重载入并热身 MPS 内核；
 # 之后 13 档全部为热态。档内不再跑预热（WARMUP=0）。每档记录用 load_s 与
 # --warm-load-threshold 判定是否真的发生了权重加载（is_warm 字段），由报告汇总。
+#
+# 内存保护（2026-12-15 复盘：baseline / bandwidth_60 因换页被污染，见 docs 报告 §4）：
+#   档前门槛（MEM_GATE）→ 档内看门狗（MEM_WATCHDOG）→ 档后判据（Δswapins / excess）→ 污染则保留现场并重跑。
+#   口径：available = free + inactive + purgeable（与 tools/monitor_machine.py 一致）。
+#   总开关 MEM_GUARD：off = 只留档后判据标记；low（默认）= 尽量不干预（门槛 3/48GiB 且不满足只告警、
+#   看门狗 1.5GiB/180s、不重跑）；strict = 严格档（8/12GiB、4GiB/60s、重跑 1 次）。单项环境变量可覆盖。
 #
 # 档位口径（共 13 档）：
 #   baseline（tier 0）：无压力，生视频基线。
@@ -34,6 +41,7 @@
 # 运行模式：
 #   SWEEP_MODE=smoke（默认 full）→ 只跑 baseline/cpu60/gpu60/bandwidth60 四档 + 末尾 baseline 复测
 #   SWEEP_MODE=full             → 13 档全量
+#   SWEEP_MODE=units            → 只跑 UNITS 指定的档位，如 UNITS="bandwidth 60"（预热条照常）
 #   其余可调项见下方「可调参数」，均可用环境变量覆盖。
 set -uo pipefail
 
@@ -89,7 +97,6 @@ NEGATIVE_PROMPT="${NEGATIVE_PROMPT:-色调艳丽，过曝，静态，细节模�
 LORA="${LORA:-}"
 WARMUP="${WARMUP:-0}"          # 档内预热条数；热启动改由 PREWARM 阶段负责
 PREWARM="${PREWARM:-1}"          # 1 = sweep 前跑 1 条不计入档位的预热条
-PREWARM_STEPS="${PREWARM_STEPS:-10}"   # 预热条步数（可小于正式步数，权重载入与步数无关）
 WARM_LOAD_THRESHOLD="${WARM_LOAD_THRESHOLD:-5.0}"   # load_s 超过该值判定为发生了权重加载（非热态）
 WARM_FIRST_STEP_RATIO="${WARM_FIRST_STEP_RATIO:-1.5}"   # first_step_s / 高噪 step p50 超过该比值判定为含冷启动代价
 RETRIES="${RETRIES:-0}"
@@ -100,11 +107,145 @@ STOP_ON_FAIL="${STOP_ON_FAIL:-0}"    # 1 = 某档失败即中止整轮
 CLEAR_QUEUE="${CLEAR_QUEUE:-0}"      # 1 = 允许 bench 清空 ComfyUI 队列（仅限本次评测自己启动的实例）
 FREE_AFTER="${FREE_AFTER:-0}"        # 1 = 每档跑完 POST /free
 HASH_WEIGHTS="${HASH_WEIGHTS:-0}"    # 1 = env.json 里对权重算 sha256（慢）
+# ---- 内存保护（可用环境变量覆盖）----
+# 总开关：off / low（默认，尽量不干预）/ strict。预设只给"未显式设置"的单项兜底，
+# 所以任何单项环境变量都能覆盖预设值。
+MEM_GUARD="${MEM_GUARD:-low}"
+case "$MEM_GUARD" in
+  off|low|strict) : ;;
+  *) echo "[sweep] WARN: 未知 MEM_GUARD=${MEM_GUARD}，按 low 处理" >&2; MEM_GUARD="low" ;;
+esac
+case "$MEM_GUARD" in
+  off)    _g_gate=0; _g_min_avail=3; _g_max_wired=48; _g_wait=60;  _g_free=0; _g_on_fail=warn
+          _g_wd=0;   _g_wd_avail=1.5; _g_wd_hold=180; _g_retry=0 ;;
+  low)    _g_gate=1; _g_min_avail=3; _g_max_wired=48; _g_wait=60;  _g_free=1; _g_on_fail=warn
+          _g_wd=1;   _g_wd_avail=1.5; _g_wd_hold=180; _g_retry=0 ;;
+  strict) _g_gate=1; _g_min_avail=8; _g_max_wired=12; _g_wait=120; _g_free=1; _g_on_fail=skip
+          _g_wd=1;   _g_wd_avail=4;   _g_wd_hold=60;  _g_retry=1 ;;
+esac
+MEM_GATE="${MEM_GATE:-$_g_gate}"                      # 1 = 档前内存门槛
+GATE_MIN_AVAIL_GIB="${GATE_MIN_AVAIL_GIB:-$_g_min_avail}"  # available 下限（GiB）
+GATE_MAX_WIRED_GIB="${GATE_MAX_WIRED_GIB:-$_g_max_wired}" # wired 上限（GiB）；上一档模型未释放会超
+GATE_WAIT_S="${GATE_WAIT_S:-$_g_wait}"                # 每个等待阶段上限（秒）
+GATE_FREE_ON_TIMEOUT="${GATE_FREE_ON_TIMEOUT:-$_g_free}"  # 1 = 第一阶段等不到就 POST /free 释放模型再等一轮
+GATE_ON_FAIL="${GATE_ON_FAIL:-$_g_on_fail}"           # warn = 门槛最终不满足只告警并继续开跑；skip = 放弃该档
+MEM_WATCHDOG="${MEM_WATCHDOG:-$_g_wd}"                # 1 = 档内看门狗
+WATCHDOG_AVAIL_GIB="${WATCHDOG_AVAIL_GIB:-$_g_wd_avail}"  # available 低于该值开始计时（GiB）
+WATCHDOG_HOLD_S="${WATCHDOG_HOLD_S:-$_g_wd_hold}"     # 持续低于阈值多久后中止该档（秒）
+MAX_SWAPIN_PAGES="${MAX_SWAPIN_PAGES:-50000}"         # 档后判据：Δswapins（页）超阈值判内存污染
+MAX_EXCESS_S="${MAX_EXCESS_S:-50}"                    # 档后判据：excess = denoise 合计 − steps×p50（秒）超阈值判内存污染
+MAX_TIER_RETRY="${MAX_TIER_RETRY:-$_g_retry}"         # 内存污染/看门狗中止后的重跑次数（0 = 只标记不重跑）
+RETRY_COOLDOWN_S="${RETRY_COOLDOWN_S:-300}"           # 重跑前冷却（秒）
 MODELS_ROOT="${MODELS_ROOT:-$HOME/Models/Wan2.2-T2V-A14B-GGUF}"
 PORT="${PORT:-8188}"
 COMFYUI_URL="${COMFYUI_URL:-http://127.0.0.1:${PORT}}"
 
 log() { echo "$*" | tee -a "$OUT/run.log"; }
+
+# ---------------- 内存读取（口径与 tools/monitor_machine.py 对齐）----------------
+# available = free + inactive + purgeable；解析失败输出 NA（调用方按"未知"处理，不阻塞也不误判）
+mem_avail_gib() {
+  local ps; ps=$(sysctl -n hw.pagesize 2>/dev/null || echo 16384)
+  vm_stat 2>/dev/null | awk -v ps="$ps" '
+    /Pages free:/      { v=$NF; gsub("\\.", "", v); pf=v }
+    /Pages inactive:/  { v=$NF; gsub("\\.", "", v); pi=v }
+    /Pages purgeable:/ { v=$NF; gsub("\\.", "", v); pp=v }
+    END { if (pf=="" || pi=="" || pp=="") print "NA"; else printf "%.2f\n", (pf+pi+pp)*ps/1073741824 }'
+}
+
+mem_wired_gib() {
+  local ps; ps=$(sysctl -n hw.pagesize 2>/dev/null || echo 16384)
+  vm_stat 2>/dev/null | awk -v ps="$ps" '
+    /Pages wired down:/ { v=$NF; gsub("\\.", "", v); pw=v }
+    END { if (pw=="") print "NA"; else printf "%.2f\n", pw*ps/1073741824 }'
+}
+
+# 档前内存门槛：available ≥ 下限 且 wired ≤ 上限；不满足先等，超时则 POST /free 释放模型再等一轮，
+# 仍不满足返回 1（调用方放弃该档）。vm_stat 读不到时按未知处理，直接放行并记日志。
+mem_gate_wait() {
+  local label="$1" phase=1 waited=0 avail wired
+  [ "$MEM_GATE" = "1" ] || return 0
+  while :; do
+    avail=$(mem_avail_gib); wired=$(mem_wired_gib)
+    case "${avail}${wired}" in
+      *NA*) log "[gate] ${label} 读不到内存（vm_stat 解析失败），跳过门槛"; return 0 ;;
+    esac
+    if awk -v a="$avail" -v w="$wired" -v amin="$GATE_MIN_AVAIL_GIB" -v wmax="$GATE_MAX_WIRED_GIB" \
+         'BEGIN{exit !(a>=amin && w<=wmax)}'; then
+      if [ "$waited" -gt 0 ] || [ "$phase" -gt 1 ]; then
+        log "[gate] ${label} 内存达标 avail=${avail}GiB wired=${wired}GiB（phase=${phase} waited=${waited}s）"
+      fi
+      return 0
+    fi
+    if [ "$waited" -ge "$GATE_WAIT_S" ]; then
+      if [ "$phase" = "1" ] && [ "$GATE_FREE_ON_TIMEOUT" = "1" ]; then
+        log "[gate] ${label} 内存未达标 avail=${avail}GiB wired=${wired}GiB（已等 ${waited}s）→ POST /free 释放模型后再等一轮"
+        curl -fsS -m 10 -X POST "$COMFYUI_URL/free" -H 'Content-Type: application/json' \
+          -d '{"unload_models": true, "free_memory": true}' >/dev/null 2>&1 || true
+        phase=2; waited=0
+        sleep 10
+        continue
+      fi
+      if [ "$GATE_ON_FAIL" = "warn" ]; then
+        log "[gate] ${label} 内存门槛超时 avail=${avail}GiB wired=${wired}GiB（门槛 avail>=${GATE_MIN_AVAIL_GIB}GiB wired<=${GATE_MAX_WIRED_GIB}GiB）→ 按 GATE_ON_FAIL=warn 继续开跑（该档可能受内存压力影响）"
+        return 0
+      fi
+      log "[gate] ${label} 内存门槛超时 avail=${avail}GiB wired=${wired}GiB（门槛 avail>=${GATE_MIN_AVAIL_GIB}GiB wired<=${GATE_MAX_WIRED_GIB}GiB）→ 放弃该档"
+      return 1
+    fi
+    if [ "$waited" = "0" ]; then
+      log "[gate] ${label} 内存未达标 avail=${avail}GiB wired=${wired}GiB，等待回落（上限 ${GATE_WAIT_S}s）"
+    fi
+    sleep 10
+    waited=$((waited+10))
+  done
+}
+
+# 档内看门狗：available 持续低于阈值 → 写触发标记 + POST /interrupt 中止当前 ComfyUI 任务
+# （bench 轮询到 history 的 error 状态后自行退出；不在这里按名杀进程）。
+mem_watchdog() {
+  local unit="$1" low_since=0 avail now
+  [ "$MEM_WATCHDOG" = "1" ] || return 0
+  while :; do
+    sleep 5
+    [ -f "$unit/bench.done" ] && return 0
+    avail=$(mem_avail_gib)
+    case "$avail" in NA) low_since=0; continue ;; esac
+    if awk -v a="$avail" -v thr="$WATCHDOG_AVAIL_GIB" 'BEGIN{exit !(a<thr)}'; then
+      now=$(date +%s)
+      if [ "$low_since" = "0" ]; then low_since=$now; fi
+      if [ $((now - low_since)) -ge "$WATCHDOG_HOLD_S" ]; then
+        echo "[watchdog] $(date +%H:%M:%S) available=${avail}GiB < ${WATCHDOG_AVAIL_GIB}GiB 持续 ${WATCHDOG_HOLD_S}s → interrupt 当前任务并中止该档" \
+          | tee -a "$OUT/run.log" "$unit/watchdog.log"
+        : > "$unit/watchdog.triggered"
+        curl -fsS -m 10 -X POST "$COMFYUI_URL/interrupt" >/dev/null 2>&1 || true
+        return 0
+      fi
+    else
+      low_since=0
+    fi
+  done
+}
+
+# 档后指标：输出 "<Δswapins 页> <excess 秒>"；取不到时为 NA
+tier_mem_metrics() {
+  local unit="$1" d_swapins excess
+  d_swapins=$(awk '
+    FNR==NR { if ($0 ~ /Swapins:/) { v=$NF; gsub("\\.", "", v); b=v } next }
+    { if ($0 ~ /Swapins:/) { v=$NF; gsub("\\.", "", v); a=v } }
+    END { if (b=="" || a=="") print "NA"; else print a-b }' "$unit/sysmem_before.txt" "$unit/sysmem_after.txt" 2>/dev/null || echo NA)
+  excess=$("$PY" -c 'import json, sys
+try:
+    row = json.loads(open(sys.argv[1]).readline())
+    dt, p50, steps = row.get("denoise_total_s"), row.get("denoise_step_p50_s"), row.get("steps")
+    if all(isinstance(x, (int, float)) for x in (dt, p50, steps)):
+        print(round(dt - steps * p50, 1))
+    else:
+        print("NA")
+except Exception:
+    print("NA")' "$unit/workload.jsonl" 2>/dev/null || echo NA)
+  echo "$d_swapins $excess"
+}
 
 log "[sweep] out=$OUT start=$(date +%H:%M:%S) mode=题数驱动 sweep_mode=$SWEEP_MODE model=$MODEL_NAME runtime=comfyui-gguf"
 log "[sweep] repo=$REPO"
@@ -114,6 +255,7 @@ log "[sweep] workflow=$WORKFLOW"
 log "[sweep] calibration=$CALIBRATION_FILE"
 log "[sweep] artifact_root=$MD"
 log "[sweep] powermetrics=$PM_FILE"
+log "[sweep] mem_guard=${MEM_GUARD} gate=${MEM_GATE} min_avail=${GATE_MIN_AVAIL_GIB}GiB max_wired=${GATE_MAX_WIRED_GIB}GiB wait=${GATE_WAIT_S}s free_on_timeout=${GATE_FREE_ON_TIMEOUT} on_fail=${GATE_ON_FAIL} watchdog=${MEM_WATCHDOG} wd_avail=${WATCHDOG_AVAIL_GIB}GiB wd_hold=${WATCHDOG_HOLD_S}s max_swapin_pages=${MAX_SWAPIN_PAGES} max_excess_s=${MAX_EXCESS_S} retry=${MAX_TIER_RETRY}"
 
 # ---------------- 前置检查（不通过就不开跑）----------------
 preflight() {
@@ -189,9 +331,10 @@ if ! preflight; then
 fi
 
 # ---------------- 环境/口径快照 ----------------
+# 注：env.json 的 prewarm_steps 恒等于 STEPS（预热条与正式档完全同参，无独立步数开关）
 PARAMS_JSON=$(printf '{"quant":"%s","resolution":"%s","frames":%s,"fps":%s,"steps":%s,"batch":%s,"cfg_high":%s,"cfg_low":%s,"shift":%s,"boundary":%s,"sampler":"%s","scheduler":"%s","negative_prompt_len":%s,"lora":"%s","warmup":%s,"prewarm":%s,"prewarm_steps":%s,"retries":%s,"sweep_mode":"%s","cooldown_s":%s}' \
   "$QUANT" "$RESOLUTION" "$FRAMES" "$FPS" "$STEPS" "$BATCH" "$CFG_HIGH" "$CFG_LOW" "$SHIFT" "$BOUNDARY" \
-  "$SAMPLER" "$SCHEDULER" "${#NEGATIVE_PROMPT}" "$LORA" "$WARMUP" "$PREWARM" "$PREWARM_STEPS" \
+  "$SAMPLER" "$SCHEDULER" "${#NEGATIVE_PROMPT}" "$LORA" "$WARMUP" "$PREWARM" "$STEPS" \
   "$RETRIES" "$SWEEP_MODE" "$COOLDOWN_S")
 HASH_FLAG=""; [ "$HASH_WEIGHTS" = "1" ] && HASH_FLAG="--hash-weights"
 "$PY" tools/snapshot_t2v_env.py --out "$OUT/env.json" --repo "$REPO" \
@@ -200,11 +343,18 @@ HASH_FLAG=""; [ "$HASH_WEIGHTS" = "1" ] && HASH_FLAG="--hash-weights"
   --models-root "$MODELS_ROOT" --powermetrics-file "$PM_FILE" \
   $HASH_FLAG --params-json "$PARAMS_JSON" || echo "[sweep] WARN: env.json 快照失败（不阻断）" >&2
 
-# ---------------- 预热条（不计入任何档位）----------------
-if [ "$PREWARM" = "1" ]; then
-  PW="$OUT/prewarm"
-  mkdir -p "$PW"
-  log "[prewarm] start $(date +%H:%M:%S) frames=$FRAMES steps=${PREWARM_STEPS}（不计入任何档位）"
+# ---------------- bench 调用（预热条与正式档共用，保证参数完全一致）----------------
+# 2026-12-15 sweep 复盘：预热条当时用 PREWARM_STEPS=10（正式档 20 步）并写死 warmup/retries，
+# 与正式档口径不一致；该轮 baseline 是全程内存最紧的一档（wired 峰值 50.8GiB、free≈1GiB、
+# 首 8 步 180–200s/it，正常 ~121s/it），归因时无法排除预热条参数差异。
+# 此后预热条与正式档只能通过本函数发起生成，避免口径漂移。
+# 注意：macOS /bin/bash 是 3.2，set -u 下展开空数组会报 unbound variable，故用字符串拼标志
+run_bench() {
+  # 用法：run_bench <bench 输出目录> <live counters 文件> <日志文件>
+  local out_dir="$1" counters="$2" log_file="$3"
+  local extra=""
+  [ "$CLEAR_QUEUE" = "1" ] && extra="$extra --clear-queue"
+  [ "$FREE_AFTER" = "1" ] && extra="$extra --free-after"
   "$PY" tools/bench_t2v.py \
     --manifest "$MANIFEST" \
     --task t2v \
@@ -212,7 +362,7 @@ if [ "$PREWARM" = "1" ]; then
     --resolution "$RESOLUTION" \
     --frames "$FRAMES" \
     --fps "$FPS" \
-    --steps "$PREWARM_STEPS" \
+    --steps "$STEPS" \
     --batch-size "$BATCH" \
     --cfg-high "$CFG_HIGH" \
     --cfg-low "$CFG_LOW" \
@@ -222,15 +372,24 @@ if [ "$PREWARM" = "1" ]; then
     --scheduler "$SCHEDULER" \
     --negative-prompt "$NEGATIVE_PROMPT" \
     --lora "$LORA" \
-    --warmup 0 \
-    --retries 0 \
+    --warmup "$WARMUP" \
     --warm-load-threshold "$WARM_LOAD_THRESHOLD" \
     --warm-first-step-ratio "$WARM_FIRST_STEP_RATIO" \
+    --retries "$RETRIES" \
     --workflow "$WORKFLOW" \
     --comfyui-url "$COMFYUI_URL" \
-    --out "$PW/bench" \
-    --live-counters-file "$PW/workload.jsonl" \
-    > "$PW/bench.log" 2>&1
+    --out "$out_dir" \
+    --live-counters-file "$counters" \
+    $extra \
+    > "$log_file" 2>&1
+}
+
+# ---------------- 预热条（不计入任何档位）----------------
+if [ "$PREWARM" = "1" ]; then
+  PW="$OUT/prewarm"
+  mkdir -p "$PW"
+  log "[prewarm] start $(date +%H:%M:%S) frames=$FRAMES steps=${STEPS}（不计入任何档位；参数与正式档完全一致）"
+  run_bench "$PW/bench" "$PW/workload.jsonl" "$PW/bench.log"
   pw_rc=$?
   pw_n=$(awk 'NF{c++} END{print c+0}' "$PW/workload.jsonl" 2>/dev/null)
   pw_n=${pw_n:-0}
@@ -247,98 +406,116 @@ UNITS_FAIL=0
 run_dim() {
   local dim="$1"; shift
   for tier in "$@"; do
+    local attempt=1
     local unit="$OUT/${dim}_${tier}"
-    mkdir -p "$unit"
-    log "[unit] ${dim} ${tier} manifest=t2v_fixed1 start $(date +%H:%M:%S)"
+    while :; do
+      mkdir -p "$unit"
+      log "[unit] ${dim} ${tier} manifest=t2v_fixed1 start $(date +%H:%M:%S) attempt=${attempt}"
 
-    # 档前系统内存快照（只读）
-    { echo "# $(date +%FT%T%z)"; vm_stat; echo; sysctl vm.swapusage; } > "$unit/sysmem_before.txt" 2>&1
+      # 0) 档前内存门槛：不满足先等，超时 POST /free 释放模型再等一轮，仍不行则放弃该档
+      if ! mem_gate_wait "${dim}_${tier}"; then
+        log "[unit] ${dim} ${tier} manifest=t2v_fixed1 end $(date +%H:%M:%S) status=FAILED reason=mem_gate attempt=${attempt}"
+        UNITS_FAIL=$((UNITS_FAIL+1))
+        if [ "$STOP_ON_FAIL" = "1" ]; then
+          log "[sweep] STOP_ON_FAIL=1，${dim} ${tier} 未过内存门槛，中止整轮"
+          log "[done] $OUT $(date +%H:%M:%S) units_ok=$UNITS_OK units_fail=$UNITS_FAIL"
+          exit 1
+        fi
+        break
+      fi
 
-    # 1) stressor（tier>0）
-    local stressor_pid=""
-    if [ "$tier" != "0" ]; then
-      case "$dim" in
-        cpu)
-          "$PY" tools/resource_stressor.py --kind cpu --target "$tier" --reserve-cores 2 \
-            --duration 0 --status-file "$unit/stressor_status.jsonl" > "$unit/stressor.log" 2>&1 &
-          stressor_pid=$! ;;
-        gpu)
-          "$PY" tools/resource_stressor.py --kind gpu --target "$tier" \
-            --duration 0 --status-file "$unit/stressor_status.jsonl" > "$unit/stressor.log" 2>&1 &
-          stressor_pid=$! ;;
-        bandwidth)
-          "$PY" tools/resource_stressor.py --kind bandwidth --target "$tier" \
-            --bandwidth-mode mixed \
-            --theoretical-bandwidth-gb-s 273 --calibration-file "$CALIBRATION_FILE" \
-            --duration 0 --status-file "$unit/stressor_status.jsonl" > "$unit/stressor.log" 2>&1 &
-          stressor_pid=$! ;;
-      esac
-      echo "$stressor_pid" > "$unit/stressor.pid"
-      echo "  stressor_pid=$stressor_pid" | tee -a "$OUT/run.log"
-    fi
+      # 档前系统内存快照（只读）
+      { echo "# $(date +%FT%T%z)"; vm_stat; echo; sysctl vm.swapusage; } > "$unit/sysmem_before.txt" 2>&1
 
-    sleep 5  # 让 stressor 起压
+      # 1) stressor（tier>0）
+      local stressor_pid=""
+      if [ "$tier" != "0" ]; then
+        case "$dim" in
+          cpu)
+            "$PY" tools/resource_stressor.py --kind cpu --target "$tier" --reserve-cores 2 \
+              --duration 0 --status-file "$unit/stressor_status.jsonl" > "$unit/stressor.log" 2>&1 &
+            stressor_pid=$! ;;
+          gpu)
+            "$PY" tools/resource_stressor.py --kind gpu --target "$tier" \
+              --duration 0 --status-file "$unit/stressor_status.jsonl" > "$unit/stressor.log" 2>&1 &
+            stressor_pid=$! ;;
+          bandwidth)
+            "$PY" tools/resource_stressor.py --kind bandwidth --target "$tier" \
+              --bandwidth-mode mixed \
+              --theoretical-bandwidth-gb-s 273 --calibration-file "$CALIBRATION_FILE" \
+              --duration 0 --status-file "$unit/stressor_status.jsonl" > "$unit/stressor.log" 2>&1 &
+            stressor_pid=$! ;;
+        esac
+        echo "$stressor_pid" > "$unit/stressor.pid"
+        echo "  stressor_pid=$stressor_pid" | tee -a "$OUT/run.log"
+      fi
 
-    # 2) monitor（后台，覆盖该档；powermetrics 跟随生视频专属文件）
-    "$PY" tools/monitor_machine.py --out "$unit/monitor" --interval 2 --duration "$MONITOR_DURATION" \
-      --follow-powermetrics --powermetrics-file "$PM_FILE" \
-      > "$unit/monitor.log" 2>&1 &
-    local monitor_pid=$!
-    echo "$monitor_pid" > "$unit/monitor.pid"
+      sleep 5  # 让 stressor 起压
 
-    # 3) bench（前台，跑完固定清单自动退出；单并发 batch=1，经 HTTP 提交 ComfyUI workflow）
-    # 注意：macOS /bin/bash 是 3.2，set -u 下展开空数组会报 unbound variable，故用字符串拼标志
-    local extra=""
-    [ "$CLEAR_QUEUE" = "1" ] && extra="$extra --clear-queue"
-    [ "$FREE_AFTER" = "1" ] && extra="$extra --free-after"
-    "$PY" tools/bench_t2v.py \
-      --manifest "$MANIFEST" \
-      --task t2v \
-      --quant "$QUANT" \
-      --resolution "$RESOLUTION" \
-      --frames "$FRAMES" \
-      --fps "$FPS" \
-      --steps "$STEPS" \
-      --batch-size "$BATCH" \
-      --cfg-high "$CFG_HIGH" \
-      --cfg-low "$CFG_LOW" \
-      --shift "$SHIFT" \
-      --boundary "$BOUNDARY" \
-      --sampler "$SAMPLER" \
-      --scheduler "$SCHEDULER" \
-      --negative-prompt "$NEGATIVE_PROMPT" \
-      --lora "$LORA" \
-      --warmup "$WARMUP" \
-      --warm-load-threshold "$WARM_LOAD_THRESHOLD" \
-      --warm-first-step-ratio "$WARM_FIRST_STEP_RATIO" \
-      --retries "$RETRIES" \
-      --workflow "$WORKFLOW" \
-      --comfyui-url "$COMFYUI_URL" \
-      --out "$unit/bench" \
-      --live-counters-file "$unit/workload.jsonl" \
-      $extra \
-      > "$unit/bench.log" 2>&1
-    local bench_rc=$?
+      # 2) monitor（后台，覆盖该档；powermetrics 跟随生视频专属文件）
+      "$PY" tools/monitor_machine.py --out "$unit/monitor" --interval 2 --duration "$MONITOR_DURATION" \
+        --follow-powermetrics --powermetrics-file "$PM_FILE" \
+        > "$unit/monitor.log" 2>&1 &
+      local monitor_pid=$!
+      echo "$monitor_pid" > "$unit/monitor.pid"
 
-    # 4) 停 monitor + stressor
-    kill "$monitor_pid" 2>/dev/null
-    [ -n "$stressor_pid" ] && kill "$stressor_pid" 2>/dev/null
-    sleep 2
+      # 3) bench（前台，跑完固定清单自动退出；单并发 batch=1，经 HTTP 提交 ComfyUI workflow）
+      #    档内看门狗后台盯内存，触发时 interrupt 当前任务，bench 轮询到 error 后自行退出
+      mem_watchdog "$unit" &
+      local watchdog_pid=$!
+      run_bench "$unit/bench" "$unit/workload.jsonl" "$unit/bench.log"
+      local bench_rc=$?
+      : > "$unit/bench.done"
+      kill "$watchdog_pid" 2>/dev/null
 
-    { echo "# $(date +%FT%T%z)"; vm_stat; echo; sysctl vm.swapusage; } > "$unit/sysmem_after.txt" 2>&1
+      # 4) 停 monitor + stressor
+      kill "$monitor_pid" 2>/dev/null
+      [ -n "$stressor_pid" ] && kill "$stressor_pid" 2>/dev/null
+      sleep 2
 
-    local n; n=$(awk 'NF{c++} END{print c+0}' "$unit/workload.jsonl" 2>/dev/null)
-    n=${n:-0}
-    local status="ok"
-    if [ "$bench_rc" != "0" ] || [ "$n" -lt "$EXPECT_N" ]; then status="FAILED"; fi
-    if [ "$status" = "ok" ]; then UNITS_OK=$((UNITS_OK+1)); else UNITS_FAIL=$((UNITS_FAIL+1)); fi
-    log "[unit] ${dim} ${tier} manifest=t2v_fixed1 end $(date +%H:%M:%S) workload=$n bench_rc=$bench_rc status=$status"
+      { echo "# $(date +%FT%T%z)"; vm_stat; echo; sysctl vm.swapusage; } > "$unit/sysmem_after.txt" 2>&1
 
-    if [ "$status" != "ok" ] && [ "$STOP_ON_FAIL" = "1" ]; then
-      log "[sweep] STOP_ON_FAIL=1，${dim} ${tier} 失败，中止整轮"
-      log "[done] $OUT $(date +%H:%M:%S) units_ok=$UNITS_OK units_fail=$UNITS_FAIL"
-      exit 1
-    fi
+      local n; n=$(awk 'NF{c++} END{print c+0}' "$unit/workload.jsonl" 2>/dev/null)
+      n=${n:-0}
+      local status="ok"
+      if [ "$bench_rc" != "0" ] || [ "$n" -lt "$EXPECT_N" ]; then status="FAILED"; fi
+
+      # 5) 档后内存污染判据：看门狗触发 / Δswapins 超阈值 / excess 超阈值
+      local metrics d_swapins excess verdict="ok"
+      metrics=$(tier_mem_metrics "$unit")
+      d_swapins=${metrics%% *}; excess=${metrics##* }
+      if [ -f "$unit/watchdog.triggered" ]; then
+        verdict="mem_abort"
+      elif [ "$d_swapins" != "NA" ] && [ "$d_swapins" -gt "$MAX_SWAPIN_PAGES" ]; then
+        verdict="mem_swapin"
+      elif [ "$excess" != "NA" ] && awk -v e="$excess" -v thr="$MAX_EXCESS_S" 'BEGIN{exit !(e>thr)}'; then
+        verdict="mem_excess"
+      fi
+      if [ "$verdict" != "ok" ]; then
+        printf '{"verdict":"%s","swapin_pages":"%s","excess_s":"%s","attempt":%s}\n' \
+          "$verdict" "$d_swapins" "$excess" "$attempt" > "$unit/mem_contaminated.json"
+      fi
+      log "[unit] ${dim} ${tier} manifest=t2v_fixed1 end $(date +%H:%M:%S) workload=$n bench_rc=$bench_rc status=$status mem_verdict=$verdict swapin_pages=$d_swapins excess_s=$excess attempt=${attempt}"
+
+      # 6) 内存污染/看门狗中止：保留现场（contaminated_ 前缀，报告脚本自动跳过）+ 冷却 + 重跑
+      if [ "$verdict" != "ok" ] && [ "$attempt" -le "$MAX_TIER_RETRY" ]; then
+        local keep="$OUT/contaminated_${dim}_${tier}_$(date +%H%M%S)"
+        mv "$unit" "$keep"
+        log "[unit] ${dim} ${tier} 内存污染（${verdict}）→ 现场保留为 $(basename "$keep")，冷却 ${RETRY_COOLDOWN_S}s 后重跑"
+        sleep "$RETRY_COOLDOWN_S"
+        attempt=$((attempt+1))
+        continue
+      fi
+
+      if [ "$status" = "ok" ] && [ "$verdict" = "ok" ]; then UNITS_OK=$((UNITS_OK+1)); else UNITS_FAIL=$((UNITS_FAIL+1)); fi
+
+      if [ "$status" != "ok" ] && [ "$STOP_ON_FAIL" = "1" ]; then
+        log "[sweep] STOP_ON_FAIL=1，${dim} ${tier} 失败，中止整轮"
+        log "[done] $OUT $(date +%H:%M:%S) units_ok=$UNITS_OK units_fail=$UNITS_FAIL"
+        exit 1
+      fi
+      break
+    done
 
     if [ "$COOLDOWN_S" != "0" ]; then sleep "$COOLDOWN_S"; fi
   done
@@ -352,6 +529,18 @@ if [ "$SWEEP_MODE" = "smoke" ]; then
   run_dim bandwidth 60
   # 注：末尾再跑一次 baseline 量漂移/热降频属 P1（需报告脚本支持 unit 后缀，
   #     否则两次会写进同一个 baseline_0 目录），本轮不默认开启。
+elif [ "$SWEEP_MODE" = "units" ]; then
+  # 只跑指定档位（定向验证 / 污染档重跑）：UNITS="<dim> <tier> [<dim> <tier> ...]"，如 "bandwidth 60"
+  # 预热条仍按 PREWARM 走（不计入任何档位）。
+  if [ -z "${UNITS:-}" ]; then
+    log "[sweep] ERROR: SWEEP_MODE=units 需要 UNITS=\"<dim> <tier> ...\""
+    exit 1
+  fi
+  set -- $UNITS
+  while [ "$#" -ge 2 ]; do
+    run_dim "$1" "$2"
+    shift 2
+  done
 else
   run_dim baseline 0          # 无资源竞争的正常表现（对照基线）
   run_dim cpu 20 40 60 80

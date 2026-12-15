@@ -94,6 +94,23 @@ class TestStressSweepScripts(unittest.TestCase):
         self.assertIn('run_dim "$1" "$2"', text)
         self.assertIn('if [ -z "${UNITS:-}" ]', text)
 
+    def test_deferred_launcher_kills_memory_hogs_safely(self):
+        """延迟启动器清场时可停 Splash / pair-bench 等常驻进程，但必须精确且可关闭。"""
+        text = (ROOT / "tools/deferred_sweep_wan22_t2v.sh").read_text(encoding="utf-8")
+        for knob in ("KILL_EXTRA", "KILL_COMM", "KILL_ARGS", "KILL_ARGS_ALL"):
+            self.assertIn(f'{knob}="${{{knob}:-', text, f"{knob} 未做成可覆盖")
+        self.assertIn('KILL_EXTRA="${KILL_EXTRA:-1}"', text)
+        self.assertIn("nvpair-*", text)
+        self.assertIn("kill_extra_procs() {", text)
+        self.assertIn("kill_extra_procs", text.split("# ---------------- 3) preflight")[0])
+        # 只按进程短名 / python 关键字匹配；自身与祖先链、sshd、powermetrics 一律跳过
+        self.assertIn("ps -Ao pid=,ucomm=,args=", text)
+        self.assertIn('case "$vcomm" in sshd*|launchd|kernel_task|powermetrics) continue ;; esac', text)
+        self.assertIn('local skip=" $$ " pid ppid', text)
+        # dry 模式只预览不杀；TERM 不退才升级 SIGKILL
+        self.assertIn('if [ "$KILL_EXTRA" = "dry" ]; then', text)
+        self.assertIn("kill -9", text)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -15,9 +15,14 @@
 #   bash tools/deferred_sweep_wan22_t2v.sh ["YYYY-MM-DD HH:MM:SS"]
 #   不传参数时使用下方 TARGET_DATETIME；环境变量可覆盖路径与 sweep 参数。
 #
-# 流程：等点 → 清场（ComfyUI 精确 PID + 残留 stressor/monitor/bench；powermetrics 不动）
-#       → preflight → 启动 ComfyUI(8188) → 等 /system_stats ready(≤300s)
+# 流程：等点 → 清场（ComfyUI 精确 PID + 残留 stressor/monitor/bench + 其它占内存常驻进程；
+#       powermetrics 不动）→ preflight → 启动 ComfyUI(8188) → 等 /system_stats ready(≤300s)
 #       → 后台启动 stress_sweep_t2v.sh → 记录 PID 后 watcher 退出。
+#
+# 清场里的「其它占内存常驻进程」（Splash 文本线服务、pair-bench 的 nvpair-* 等）由 KILL_EXTRA 控制：
+#   1（默认）按名单停；0 = 不动；dry = 只打印将要停的进程（预览）。
+#   只按「进程短名精确/前缀」或「python 进程 + 命令行关键字」匹配，不做整条命令行模糊匹配；
+#   本脚本自身及其祖先进程链（ssh 会话等）一律跳过，sshd / launchd / powermetrics 永不碰。
 set -uo pipefail
 
 # ---------------- 基础配置（全部可用环境变量覆盖）----------------
@@ -31,6 +36,90 @@ PORT="${PORT:-8188}"
 COMFY_URL="${COMFY_URL:-http://127.0.0.1:${PORT}}"
 COMFYUI_URL="${COMFYUI_URL:-$COMFY_URL}"
 COMFY_ARGS="${COMFY_ARGS:---fast-disk --cache-none}"
+
+# 清场时额外要停的常驻进程（占内存、与本次生视频评测无关）
+KILL_EXTRA="${KILL_EXTRA:-1}"                       # 1 = 按名单停；0 = 不动；dry = 只预览
+KILL_COMM="${KILL_COMM:-splash nvpair-*}"           # 进程短名（ucomm），支持 nvpair-* 前缀通配
+KILL_ARGS="${KILL_ARGS:--m server.server}"          # python 进程的命令行需包含（用 -m 形式降低误命中）
+KILL_ARGS_ALL="${KILL_ARGS_ALL:-splash}"            # ……并且同时包含这些关键字
+# 默认不动的（容易断会话 / 丢界面状态，需要时显式加进 KILL_COMM 或 KILL_ARGS）：
+#   UURemote（远程桌面）、DeepSeek Harness、qwen_image_mcp.py
+
+kill_extra_procs() {
+  case "$KILL_EXTRA" in
+    1|yes|on|dry) : ;;
+    *) log "清场(其它进程): KILL_EXTRA=${KILL_EXTRA}，跳过"; return 0 ;;
+  esac
+  # 本脚本自身 + 祖先进程链（ssh 会话 / nohup 等）一律跳过
+  local skip=" $$ " pid ppid
+  pid=$$
+  while [ -n "$pid" ] && [ "$pid" != "0" ] && [ "$pid" != "1" ]; do
+    ppid=$(ps -o ppid= -p "$pid" 2>/dev/null | tr -d ' ')
+    [ -n "$ppid" ] || break
+    skip="$skip$ppid "
+    pid="$ppid"
+  done
+  local victims pids="" vpid vcomm vargs
+  victims=$(ps -Ao pid=,ucomm=,args= 2>/dev/null | awk -v cp="$KILL_COMM" -v ak="$KILL_ARGS" -v aa="$KILL_ARGS_ALL" '
+    BEGIN { nc = split(cp, C, " "); na = split(aa, A, " ") }
+    {
+      pid = $1; comm = $2
+      args = ""
+      for (i = 3; i <= NF; i++) args = args (i > 3 ? " " : "") $i
+      hit = 0
+      for (i = 1; i <= nc; i++) {
+        p = C[i]
+        if (p ~ /\*$/) { pre = substr(p, 1, length(p) - 1); if (index(comm, pre) == 1) hit = 1 }
+        else if (comm == p) hit = 1
+      }
+      if (!hit && ak != "" && tolower(comm) ~ /^python/) {
+        hit = (index(args, ak) > 0)
+        for (i = 1; i <= na && hit; i++) if (index(args, A[i]) == 0) hit = 0
+      }
+      if (hit) print pid "\t" comm "\t" args
+    }')
+  if [ -z "$victims" ]; then
+    log "清场(其它进程): 无匹配进程"
+    return 0
+  fi
+  while IFS="$(printf '\t')" read -r vpid vcomm vargs; do
+    [ -n "$vpid" ] || continue
+    case "$skip" in *" $vpid "*) continue ;; esac
+    case "$vcomm" in sshd*|launchd|kernel_task|powermetrics) continue ;; esac
+    pids="$pids$vpid "
+    log "清场(其它进程): PID=$vpid COMM=$vcomm CMD=$(printf '%s' "$vargs" | cut -c1-120)"
+  done <<EOF
+$victims
+EOF
+  if [ -z "$pids" ]; then
+    log "清场(其它进程): 过滤后无可停进程"
+    return 0
+  fi
+  if [ "$KILL_EXTRA" = "dry" ]; then
+    log "清场(其它进程): dry 模式，未发送信号（将停:${pids}）"
+    return 0
+  fi
+  for pid in $pids; do kill "$pid" 2>/dev/null; done
+  log "已发送 SIGTERM 到:${pids}，等待 10s"
+  local waited=0 alive
+  while :; do
+    alive=0
+    for pid in $pids; do kill -0 "$pid" 2>/dev/null && alive=1; done
+    [ "$alive" = "0" ] && break
+    if [ "$waited" -ge 10 ]; then
+      for pid in $pids; do
+        if kill -0 "$pid" 2>/dev/null; then
+          log "清场(其它进程): PID=$pid TERM 未退出，升级 SIGKILL"
+          kill -9 "$pid" 2>/dev/null
+        fi
+      done
+      break
+    fi
+    sleep 1
+    waited=$((waited + 1))
+  done
+  log "清场(其它进程)完成"
+}
 
 MODEL_NAME="${MODEL_NAME:-Wan2.2-T2V-A14B}"
 ARTIFACT_ROOT="${ARTIFACT_ROOT:-$REPO/results/$MODEL_NAME}"
@@ -128,6 +217,10 @@ else
   log "清场完成，复查残留:"
   pgrep -afil "resource_stressor|monitor_machine|bench_t2v|main.py --listen 127.0.0.1 --port ${PORT}" 2>/dev/null | grep -v powermetrics | tee -a "$LOG" || log "  无残留"
 fi
+
+# 2.3 其它占内存的常驻进程（Splash / pair-bench 等），在起 ComfyUI 之前停掉
+kill_extra_procs
+log "清场后内存: $(top -l 1 -n 0 | grep '^PhysMem' | sed 's/  */ /g')"
 
 # ---------------- 3) preflight ----------------
 ok=1

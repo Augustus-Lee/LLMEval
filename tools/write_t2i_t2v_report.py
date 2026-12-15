@@ -17,6 +17,10 @@
   - 热启动校验：is_warm（load_s ≤ --warm-load-threshold 为热态），报告按档统计 热/冷/未知。
   - 资源峰值取 monitor/metrics.jsonl 的极值（内存峰值、available 最低、swap 峰值与增量、compressor 峰值）。
   - 预热条落在 <root>/prewarm/，不是 <dim>_<tier>/ 单元，天然不计入报告。
+  - 图表：端到端耗时 + 其它关键指标（text_encode_s / first_step_s / denoise_step_s /
+    video_sec_per_hour）各一张「vs 档位」折线图，口径与端到端图一致（三条折线 + 0% baseline 点）；
+    指标全为 N/A 时不出图（不补 0）。
+  - video_sec_per_hour = (num_frames / fps) / end_to_end_s × 3600，即每小时产出多少秒视频；缺字段为 null。
 """
 from __future__ import annotations
 
@@ -108,19 +112,30 @@ def _monitor_means(mdir: Path) -> Dict[str, Optional[float]]:
 
 def _stressor_means(unit_dir: Path) -> Dict[str, Optional[float]]:
     rows = read_jsonl(unit_dir / "stressor_status.jsonl")
-    cpu, gpu_duty, bw = [], [], []
+    cpu, gpu_duty, bw, bw_cpu, bw_gpu = [], [], [], [], []
     for r in rows:
         a = r.get("achieved") or {}
         if _finite(a.get("cpu_percent")):
             cpu.append(float(a["cpu_percent"]))
         if _finite(a.get("gpu_duty")):
             gpu_duty.append(float(a["gpu_duty"]))
-        if _finite(a.get("measured_gb_s")):
-            bw.append(float(a["measured_gb_s"]))
-    return {"cpu_percent": _mean(cpu), "gpu_duty": _mean(gpu_duty), "bw_measured_gb_s": _mean(bw)}
+        # 带宽达成值：旧口径字段 measured_gb_s；mixed 模式 stressor 实际写出的是
+        # mixed_total_effective_gbps（CPU+GPU 混合流式自测 GB/s）。两者同时存在时以旧字段为准。
+        bw_val = a.get("measured_gb_s")
+        if not _finite(bw_val):
+            bw_val = a.get("mixed_total_effective_gbps")
+        if _finite(bw_val):
+            bw.append(float(bw_val))
+        if _finite(a.get("mixed_cpu_effective_gbps")):
+            bw_cpu.append(float(a["mixed_cpu_effective_gbps"]))
+        if _finite(a.get("mixed_gpu_effective_gbps")):
+            bw_gpu.append(float(a["mixed_gpu_effective_gbps"]))
+    return {"cpu_percent": _mean(cpu), "gpu_duty": _mean(gpu_duty),
+            "bw_measured_gb_s": _mean(bw),
+            "bw_cpu_gb_s": _mean(bw_cpu), "bw_gpu_gb_s": _mean(bw_gpu)}
 
 
-_SEG_FIELDS = ("load_s", "text_encode_s", "first_step_s",
+_SEG_FIELDS = ("load_s", "text_encode_s", "first_step_s", "denoise_step_s",
                "denoise_high_noise_s", "denoise_low_noise_s", "expert_switch_s",
                "denoise_total_s", "vae_decode_s", "save_s",
                "denoise_high_step_p50_s", "denoise_high_step_p95_s",
@@ -134,6 +149,19 @@ def _segment_means(ok_rows: List[Dict[str, Any]]) -> Dict[str, Optional[float]]:
         vals = [float(r[k]) for r in ok_rows if _finite(r.get(k))]
         out[k] = _mean(vals) if vals else None
     return out
+
+
+def _video_sec_per_hour(row: Dict[str, Any]) -> Optional[float]:
+    """每小时产出多少秒视频：(num_frames / fps) / end_to_end_s × 3600。
+
+    缺 num_frames / fps（生图记录）或 end_to_end_s 非正时返回 None，不补 0。
+    """
+    frames, fps, e2e = row.get("num_frames"), row.get("fps"), row.get("end_to_end_s")
+    if not (_finite(frames) and _finite(fps) and _finite(e2e)):
+        return None
+    if float(fps) <= 0 or float(e2e) <= 0:
+        return None
+    return float(frames) / float(fps) / float(e2e) * 3600.0
 
 
 def _warm_stats(ok_rows: List[Dict[str, Any]]) -> Dict[str, Any]:
@@ -193,6 +221,20 @@ def collect_unit(unit_dir: Path, meta: Dict[str, Dict[str, Any]]) -> Optional[Di
     e2e = _mean([r.get("end_to_end_s") for r in ok])
     load = _mean([_load_s(r) for r in ok])
     m = meta.get(name, {})
+    errors = sorted({str(r.get("error"))[:80] for r in fail})[:5]
+    # sweep 档后判据写下的内存污染标记（tools/stress_sweep_t2v.sh）：
+    # 看门狗中止 / Δswapins 超阈值 / excess 超阈值。存在即在错误摘要里显式标出。
+    mem_verdict = None
+    marker = unit_dir / "mem_contaminated.json"
+    if marker.exists():
+        mem_verdict = "mem_contaminated"
+        try:
+            mk = json.loads(marker.read_text(encoding="utf-8"))
+            mem_verdict = str(mk.get("verdict") or mem_verdict)
+            errors = errors + ["内存污染: {} (Δswapins={} 页, excess={}s)".format(
+                mem_verdict, mk.get("swapin_pages", "NA"), mk.get("excess_s", "NA"))]
+        except (ValueError, OSError):
+            errors = errors + ["内存污染: 标记文件解析失败"]
     return {
         "name": name,
         "resource": resource,
@@ -206,7 +248,9 @@ def collect_unit(unit_dir: Path, meta: Dict[str, Dict[str, Any]]) -> Optional[Di
         "e2e": e2e,
         "load": load,
         "items_per_min": (60.0 / e2e) if _finite(e2e) and float(e2e) > 0 else None,
-        "errors": sorted({str(r.get("error"))[:80] for r in fail})[:5],
+        "video_sec_per_hour": _mean([_video_sec_per_hour(r) for r in ok]),
+        "errors": errors,
+        "mem_verdict": mem_verdict,
         "monitor": _monitor_means(unit_dir / "monitor"),
         "peaks": _monitor_peaks(unit_dir / "monitor"),
         "segments": _segment_means(ok),
@@ -275,21 +319,50 @@ def build_html(units: List[Dict[str, Any]], task: str, run_id: str, out_html: Pa
     tier_x = ["20%", "40%", "60%", "80%"]
     metric_tier_x = (["0%"] + tier_x) if baseline_units else tier_x
 
-    series = []
-    for r in ["cpu", "gpu", "bandwidth"]:
-        points = [u["e2e"] for u in by_res[r]]
-        if baseline_units:
-            points = [baseline_units[0]["e2e"]] + points
-        series.append({"name": RESOURCE_LABEL[r], "color": SERIES_COLOR[r], "points": points})
-    chart = line_chart_svg(
+    def _series_for(getter):
+        """三条折线（CPU / GPU / 带宽）共用 0% baseline 点；缺失值保持 None。"""
+        series = []
+        for r in ["cpu", "gpu", "bandwidth"]:
+            points = [getter(u) for u in by_res[r]]
+            if baseline_units:
+                points = [getter(baseline_units[0])] + points
+            series.append({"name": RESOURCE_LABEL[r], "color": SERIES_COLOR[r], "points": points})
+        return series
+
+    def _metric_chart(title, getter, y_label, fmt):
+        series = _series_for(getter)
+        if not any(_finite(pt) for sr in series for pt in sr["points"]):
+            return ""  # 该指标全为 N/A（如生图没有 num_frames/fps）→ 不出图
+        return line_chart_svg(title, series, metric_tier_x, y_label, value_fmt=fmt)
+
+    chart = _metric_chart(
         "端到端耗时 vs 档位（CPU / GPU / 带宽，0% = 无压测对照）",
-        series, metric_tier_x, "端到端耗时 (s)",
-        value_fmt=lambda v: f"{v:.2f} s",
-    )
+        lambda u: u["e2e"], "端到端耗时 (s)", lambda v: f"{v:.2f} s")
+
+    # 其它关键指标：与端到端图同口径（横轴档位、三条折线、0% = baseline）
+    extra_specs = [
+        ("文本编码耗时 text_encode_s vs 档位（CPU / GPU / 带宽，0% = 无压测对照）",
+         lambda u: u["segments"].get("text_encode_s"), "text_encode_s (s)", lambda v: f"{v:.2f} s"),
+        ("首步耗时 first_step_s vs 档位（CPU / GPU / 带宽，0% = 无压测对照）",
+         lambda u: u["segments"].get("first_step_s"), "first_step_s (s)", lambda v: f"{v:.2f} s"),
+        ("去噪单步均值 denoise_step_s vs 档位（CPU / GPU / 带宽，0% = 无压测对照）",
+         lambda u: u["segments"].get("denoise_step_s"), "denoise_step_s (s)", lambda v: f"{v:.2f} s"),
+        ("视频产出率 video_sec_per_hour vs 档位（CPU / GPU / 带宽，0% = 无压测对照）",
+         lambda u: u.get("video_sec_per_hour"), "video_sec_per_hour (秒视频/小时)", lambda v: f"{v:.3f} s/h"),
+    ]
+    extra_charts = []
+    for title, getter, y_label, fmt in extra_specs:
+        svg = _metric_chart(title, getter, y_label, fmt)
+        if svg:
+            extra_charts.append(f"<div>{svg}</div>")
+    extra_charts_html = "".join(extra_charts)
 
     # 档位明细表
+    show_video_rate = task == "t2v"
     detail_head = ("<tr><th>单元</th><th>资源</th><th>档位</th><th>题目</th><th>成功</th><th>失败</th>"
-                   "<th>端到端均值 (s)</th><th>加载均值 (s)</th><th>条/分钟</th><th>错误摘要</th></tr>")
+                   "<th>端到端均值 (s)</th><th>加载均值 (s)</th><th>条/分钟</th>"
+                   + ("<th>视频秒/小时</th>" if show_video_rate else "")
+                   + "<th>错误摘要</th></tr>")
     detail_rows = []
     for u in sorted(units, key=lambda x: (ORDER[x["resource"]], x["tier"])):
         err = "; ".join(u["errors"]) if u["errors"] else "—"
@@ -297,7 +370,9 @@ def build_html(units: List[Dict[str, Any]], task: str, run_id: str, out_html: Pa
             f"<tr><td>{u['name']}</td><td>{RESOURCE_LABEL[u['resource']]}</td><td>{u['tier']:g}</td>"
             f"<td>{u['n_workload']}</td><td>{u['n_ok']}</td><td>{u['n_fail']}</td>"
             f"<td><b>{_f(u['e2e'])}</b></td><td>{_f(u['load'])}</td>"
-            f"<td>{_f(u['items_per_min'], 3)}</td><td class=\"muted\">{_esc(err)}</td></tr>"
+            f"<td>{_f(u['items_per_min'], 3)}</td>"
+            + (f"<td>{_f(u.get('video_sec_per_hour'), 3)}</td>" if show_video_rate else "")
+            + f"<td class=\"muted\">{_esc(err)}</td></tr>"
         )
 
     # 资源监控表
@@ -313,9 +388,11 @@ def build_html(units: List[Dict[str, Any]], task: str, run_id: str, out_html: Pa
         if u["resource"] == "cpu" and st["cpu_percent"] is not None:
             achieved = f"CPU {st['cpu_percent']:.0f}%"
         elif u["resource"] == "gpu" and st["gpu_duty"] is not None:
-            achieved = f"GPU duty {st['gpu_duty']:.0f}%"
+            achieved = f"GPU duty {st['gpu_duty']:.2f}"
         elif u["resource"] == "bandwidth" and st["bw_measured_gb_s"] is not None:
             achieved = f"{st['bw_measured_gb_s']:.0f} GB/s"
+            if st.get("bw_cpu_gb_s") is not None and st.get("bw_gpu_gb_s") is not None:
+                achieved += (f"（CPU {st['bw_cpu_gb_s']:.0f} + GPU {st['bw_gpu_gb_s']:.0f}）")
         elif u["resource"] == "baseline":
             achieved = "无压测"
         pk = u["peaks"]
@@ -329,7 +406,7 @@ def build_html(units: List[Dict[str, Any]], task: str, run_id: str, out_html: Pa
         )
 
     seg_head = ("<tr><th>单元</th><th>load_s</th><th>text_encode_s</th><th>first_step_s</th>"
-                "<th>首步/稳态</th>"
+                "<th>denoise 均值 (s)</th><th>首步/稳态</th>"
                 "<th>高噪 step p50/p95 (s)</th><th>低噪 step p50/p95 (s)</th>"
                 "<th>专家切换 (s)</th><th>VAE 解码 (s)</th><th>编码落盘 (s)</th>"
                 "<th>热启动校验</th><th>计时来源</th></tr>")
@@ -341,7 +418,8 @@ def build_html(units: List[Dict[str, Any]], task: str, run_id: str, out_html: Pa
         src = ", ".join(w["timing_sources"]) if w["timing_sources"] else "—"
         seg_rows.append(
             f"<tr><td>{u['name']}</td><td>{_f(sg['load_s'])}</td><td>{_f(sg['text_encode_s'])}</td>"
-            f"<td>{_f(sg['first_step_s'])}</td><td>{_f(sg['first_step_ratio'])}</td>"
+            f"<td>{_f(sg['first_step_s'])}</td><td>{_f(sg['denoise_step_s'])}</td>"
+            f"<td>{_f(sg['first_step_ratio'])}</td>"
             f"<td>{_f(sg['denoise_high_step_p50_s'])} / {_f(sg['denoise_high_step_p95_s'])}</td>"
             f"<td>{_f(sg['denoise_low_step_p50_s'])} / {_f(sg['denoise_low_step_p95_s'])}</td>"
             f"<td>{_f(sg['expert_switch_s'])}</td><td>{_f(sg['vae_decode_s'])}</td>"
@@ -373,20 +451,27 @@ def build_html(units: List[Dict[str, Any]], task: str, run_id: str, out_html: Pa
 </section>
 
 <section>
-<h2>三、分段计时与热启动校验（主指标）</h2>
+<h2>三、其它关键指标 vs 档位</h2>
+<p class="muted">与上图同口径：三条折线 = CPU / GPU / 带宽；X = 目标档位百分比；<b>0% 点为 baseline 无压测对照</b>，三条折线共用该点。鼠标悬停查看数值；取不到的分段字段保持 N/A，不补 0（缺线）。</p>
+<div>{extra_charts_html}</div>
+<div class="callout info"><b>口径：</b><code>text_encode_s</code> = UMT5 文本编码耗时；<code>first_step_s</code> = 高噪专家第 1 步耗时（含首步权重载入/调度）；<code>denoise_step_s</code> = 全部去噪步的均值（steps 步）；<code>video_sec_per_hour</code> = (num_frames / fps) ÷ end_to_end_s × 3600，即每小时产出多少秒视频（本轮 33 帧 / 16 fps ≈ 2.06 s 一条）。</div>
+</section>
+
+<section>
+<h2>四、分段计时与热启动校验（主指标）</h2>
 <p class="muted">分段与逐步耗时来自 ComfyUI <code>/ws</code> 的 executing / progress 事件；<code>first_step_s</code> 对应文本线的 prefill 侧，<code>denoise_*_step_p50/p95</code> 对应 decode 侧。</p>
 <div class="table-wrap"><table>{seg_head}{''.join(seg_rows)}</table></div>
 <div class="callout {'warn' if (n_cold_total or n_unknown_total) else 'info'}"><b>热启动校验（双判据）：</b>loader 节点一定会执行且<b>不含权重真正载入</b>（权重在首个采样步内载入），因此同时看 <code>load_s ≤ --warm-load-threshold</code> 与 <code>first_step_s / 高噪 step p50 ≤ --warm-first-step-ratio</code>（首步/稳态列）。本轮含冷启动代价（非热态）记录 {n_cold_total} 条、未知 {n_unknown_total} 条；非热态档位的 e2e 与吞吐不可与其余档位直接比较，需扣除冷启动代价或重跑。</div>
 </section>
 
 <section>
-<h2>四、资源监控（均值 + 峰值）</h2>
+<h2>五、资源监控（均值 + 峰值）</h2>
 <div class="table-wrap"><table>{mon_head}{''.join(mon_rows)}</table></div>
 <div class="callout warn"><b>说明：</b>stressor 达成值为该档 stressor_status.jsonl 的均值；GPU/带宽档位表示压测 duty 强度，不是模型实时利用率。峰值为 monitor/metrics.jsonl 的极值（内存峰值、available 最低、swap 峰值与增量、compressor 峰值）。内存 / swap 与模型常驻占用的因果拆分需另备模型加载前基线，缺失时保持保守结论。</div>
 </section>
 
 <section>
-<h2>五、结论与注意事项</h2>
+<h2>六、结论与注意事项</h2>
 <div class="callout info"><b>样本量限制：</b>本轮共 {total} 题（{len(units)} 档位单元），单并发 batch=1；档位结论以端到端耗时趋势与分段计时为主。</div>
 <div class="callout info"><b>失败样本：</b>共 {total_fail} 条失败，明细见档位表错误摘要列；失败/超时显式记录，不静默丢弃。</div>
 </section>

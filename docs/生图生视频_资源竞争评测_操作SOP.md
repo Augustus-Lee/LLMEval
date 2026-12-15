@@ -192,8 +192,7 @@ stressor/monitor/bench 进程、磁盘与 swap 水位、workflow 模板校验）
 | `FRAMES` | `33` | 帧数（须 4n+1；29/33/37/41/49/81 合法，30 会被取整成 29） |
 | `STEPS` | **`20`** | 正式步数（官方 `sample_steps=40`；加速口径，13 档同口径）→ `split_step=18`（高噪 18 + 低噪 2） |
 | `WARMUP` | `0` |
-| `PREWARM` | `1` | sweep 前跑 1 条**不计入任何档位**的预热条（落 `$OUT/prewarm/`） |
-| `PREWARM_STEPS` | `10` | 预热条步数（可小于正式步数，权重载入与步数无关） |
+| `PREWARM` | `1` | sweep 前跑 1 条**不计入任何档位**的预热条（落 `$OUT/prewarm/`）；参数与正式档**完全一致**（共用 `run_bench`，步数恒等于 `STEPS`，已移除 `PREWARM_STEPS`） |
 | `WARM_LOAD_THRESHOLD` | `5.0` | `load_s` 超过该值（秒）判定为发生了权重加载（`is_warm=false`） |
 | `RETRIES` | `0` | 单条失败重试次数（记 `retry_count`） |
 | `NEGATIVE_PROMPT` | **官方默认（137 字）** | 脚本默认已填 Wan2.2 官方 `sample_neg_prompt`；覆盖时 13 档必须一致，为空会告警 |
@@ -203,6 +202,15 @@ stressor/monitor/bench 进程、磁盘与 swap 水位、workflow 模板校验）
 | `COOLDOWN_S` | `60` | 档间冷却（温度/内存回落） |
 | `STOP_ON_FAIL` | `0` | `1` = 某档失败即中止整轮 |
 | `CLEAR_QUEUE` | `0` | `1` = 允许 bench 清空 ComfyUI 队列（仅限本次评测自己启动的实例） |
+| `MEM_GUARD` | **`low`** | 内存保护总开关：`off` = 只留档后判据标记；`low` = 尽量不干预（门槛 3/48 GiB 且不满足只告警、看门狗 1.5 GiB/180s、不重跑）；`strict` = 8/12 GiB、看门狗 4 GiB/60s、重跑 1 次。单项环境变量可覆盖预设 |
+| `MEM_GATE` | 随预设（low `1`） | 档前内存门槛：不满足先等，超时 `POST /free` 释放模型再等一轮，仍不行按 `GATE_ON_FAIL` 处理 |
+| `GATE_MIN_AVAIL_GIB` / `GATE_MAX_WIRED_GIB` | 随预设（low `3` / `48`） | 门槛阈值（GiB）；available = free + inactive + purgeable，与 `monitor_machine.py` 同口径 |
+| `GATE_WAIT_S` / `GATE_FREE_ON_TIMEOUT` | 随预设（low `60` / `1`） | 每个等待阶段上限（秒）/ 超时是否先 `/free` |
+| `GATE_ON_FAIL` | 随预设（low `warn`） | 门槛最终不满足：`warn` = 记日志后继续开跑（该档可能被污染，由档后判据标出）；`skip` = 放弃该档 |
+| `MEM_WATCHDOG` | 随预设（low `1`） | 档内看门狗：available 持续低于阈值 → `POST /interrupt` 中止当前任务（bench 轮询到 error 自行退出） |
+| `WATCHDOG_AVAIL_GIB` / `WATCHDOG_HOLD_S` | 随预设（low `1.5` / `180`） | 看门狗阈值（GiB）/ 持续时长（秒）；low 档只在系统接近 OOM 时才兜底中止 |
+| `MAX_SWAPIN_PAGES` / `MAX_EXCESS_S` | `50000` / `50` | 档后判据：Δswapins（页）或 excess = denoise 合计 − steps×p50（秒）超阈值 → 判内存污染（三档预设相同） |
+| `MAX_TIER_RETRY` / `RETRY_COOLDOWN_S` | 随预设（low `0` / `300`） | 内存污染或看门狗中止后的重跑次数（0 = 只标记不重跑）/ 重跑前冷却（秒）；污染现场保留为 `contaminated_<dim>_<tier>_<TS>/`（报告脚本自动跳过） |
 | `FREE_AFTER` | `0` | `1` = 每档跑完 `POST /free` |
 | `HASH_WEIGHTS` | `0` | `1` = env.json 里对权重算 sha256（10GB 级，慢） |
 
@@ -223,7 +231,7 @@ SWEEP_MODE=smoke \   # NEGATIVE_PROMPT 默认已是官方值
 nohup bash tools/stress_sweep_t2v.sh > $MD/stress_sweep_run_$TS.log 2>&1 & echo $! > $MD/stress_sweep_t2v.pid'
 ```
 
-注意：热启动口径改为 **sweep 前跑 1 条预热条**（`PREWARM=1`，落 `<OUT>/prewarm/`，不进任何档位），档内 `WARMUP=0`，单档墙钟 = 1 条耗时；
+注意：热启动口径改为 **sweep 前跑 1 条预热条**（`PREWARM=1`，落 `<OUT>/prewarm/`，不进任何档位，参数与正式档完全同参、步数 = `STEPS`），档内 `WARMUP=0`，单档墙钟 = 1 条耗时；
 每档记录带 `is_warm`（`load_s ≤ WARM_LOAD_THRESHOLD`）与 `timing_source`（`ws_events`），报告按档统计热/冷/未知。
 原注：每档现在会先跑 `WARMUP=1` 条预热
 

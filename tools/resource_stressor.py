@@ -577,6 +577,36 @@ def _stream_worker(stop_evt: threading.Event, gate: Optional[threading.Event],
         local_counter[0] += per_iter
 
 
+# MLX 缓冲缓存回收间隔（迭代数）。每轮都会新分配一个 buf_bytes 的 out；缓存上限作为防御性
+# 约束保留。单跑压测（2026-12-15，60s）实测：旧版 wired 只多 ~1.4GiB 且平稳，新旧版实测带宽
+# 157.1 / 155.8 GB/s 无差异——sweep 中 bandwidth_60 的 +16GiB wired 尖峰不是压测自身分配。
+_MLX_CLEAR_EVERY = 64
+
+
+def _mlx_mem_stats() -> Dict[str, float]:
+    """读取 MLX 分配器统计（MiB），写进 status 便于核对 stressor 自身占用。
+
+    MLX 不可用或 API 缺失时返回空字典（不补 0）。字段：
+      mlx_active_mib / mlx_cache_mib / mlx_peak_mib
+    """
+    try:
+        import mlx.core as mx  # noqa: WPS433
+    except Exception:
+        return {}
+    out: Dict[str, float] = {}
+    for key, fn in (("mlx_active_mib", "get_active_memory"),
+                    ("mlx_cache_mib", "get_cache_memory"),
+                    ("mlx_peak_mib", "get_peak_memory")):
+        f = getattr(mx, fn, None)
+        if f is None:
+            continue
+        try:
+            out[key] = round(float(f()) / (1024 * 1024), 1)
+        except Exception:
+            continue
+    return out
+
+
 def _gpu_stream_worker(stop_evt: threading.Event, gate: Optional[threading.Event],
                        local_counter: List[int], buf_bytes: int) -> None:
     """单 GPU worker：预分配大缓冲上反复 ``a + b`` 流式读写，累计搬移字节数。
@@ -584,19 +614,33 @@ def _gpu_stream_worker(stop_evt: threading.Event, gate: Optional[threading.Event
     与 CPU worker 不同，这里用 MLX elementwise add（读 a + 读 b + 写 out，共 3×n×4 字节），
     是纯访存负载（不是 matmul 算力负载），正对"统一内存带宽"这一被测对象。
     ``gate`` 非空时按 duty-cycle 门控，用于把 GPU 带宽压到低档位。
+
+    内存口径：每轮新分配一个 ``buf_bytes`` 的 ``out``；这里把 MLX 缓存池限制在 2 个 ``out``
+    缓冲，并在门控空闲期每 ``_MLX_CLEAR_EVERY`` 轮 ``clear_cache()`` 把缓存还给系统。
+    说明：sweep 中 ``bandwidth_60`` 出现的 +16GiB wired 尖峰**不是**压测自身分配造成的——
+    2026-12-15 单跑压测实测旧版 60s 内 wired 只多 ~1.4GiB 且平稳（MLX active 768MiB /
+    cache 256MiB / peak 1024MiB），新旧版实测带宽一致（157.1 / 155.8 GB/s）。上限作为
+    防御性约束保留。
     """
     import mlx.core as mx  # noqa: WPS433
     n = max(2, buf_bytes // 4)  # float32
     a = mx.random.normal(shape=(n,))
     b = mx.random.normal(shape=(n,))
     per_iter = 3 * n * 4  # 读 a + 读 b + 写 out
+    if hasattr(mx, "set_cache_limit"):
+        mx.set_cache_limit(2 * buf_bytes)
+    iters_since_clear = 0
     while not stop_evt.is_set():
         if gate is not None:
             gate.wait()
             if stop_evt.is_set():
                 break
+            if iters_since_clear >= _MLX_CLEAR_EVERY and hasattr(mx, "clear_cache"):
+                mx.clear_cache()
+                iters_since_clear = 0
         out = a + b
         mx.eval(out)
+        iters_since_clear += 1
         local_counter[0] += per_iter
 
 
@@ -837,7 +881,8 @@ class BandwidthStressor:
                 gbs = (total - prev) / 1e9 / (now - prev_t) if now > prev_t else 0.0
                 prev, prev_t = total, now
                 self.status.report({"gpu_effective_gbps": round(gbs, 2),
-                                    "duty": round(duty, 3)}, True,
+                                    "duty": round(duty, 3),
+                                    **_mlx_mem_stats()}, True,
                                    {"measurement": "gpu_open_loop", "mode": "gpu"})
         finally:
             self._shutdown()
@@ -888,7 +933,8 @@ class BandwidthStressor:
                     {"mixed_cpu_effective_gbps": round(cpu_gbs, 2),
                      "mixed_gpu_effective_gbps": round(gpu_gbs, 2),
                      "mixed_total_effective_gbps": round(cpu_gbs + gpu_gbs, 2),
-                     "cpu_workers": cpu_workers, "duty": round(duty, 3)}, True,
+                     "cpu_workers": cpu_workers, "duty": round(duty, 3),
+                     **_mlx_mem_stats()}, True,
                     {"measurement": "mixed_open_loop", "mode": "mixed"})
         finally:
             self._shutdown()

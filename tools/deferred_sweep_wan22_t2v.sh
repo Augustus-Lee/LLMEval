@@ -44,6 +44,7 @@ KILL_COMM="${KILL_COMM:-splash nvpair-* llama-server}"  # 进程短名（ucomm�
 KILL_PYEXE="${KILL_PYEXE:-mlx_lm.server}"           # python 进程 args 含这些可执行名任一即命中（空格分隔）
 KILL_ARGS="${KILL_ARGS:--m server.server}"          # python 进程的命令行需包含（用 -m 形式降低误命中）
 KILL_ARGS_ALL="${KILL_ARGS_ALL:-splash}"            # ……并且同时包含这些关键字
+KILL_ARGS_ANY="${KILL_ARGS_ANY:-long_pair.sh}"      # 任意进程（不限 python）args 含任一关键字即命中（空格分隔）
 # 默认不动的（容易断会话 / 丢界面状态，需要时显式加进 KILL_COMM 或 KILL_ARGS）：
 #   UURemote（远程桌面）、DeepSeek Harness、qwen_image_mcp.py
 
@@ -80,8 +81,8 @@ kill_extra_procs() {
     pid="$ppid"
   done
   local victims pids="" vpid vcomm vargs
-  victims=$(ps -Ao pid=,ucomm=,args= 2>/dev/null | awk -v cp="$KILL_COMM" -v pe="$KILL_PYEXE" -v ak="$KILL_ARGS" -v aa="$KILL_ARGS_ALL" '
-    BEGIN { nc = split(cp, C, " "); npe = split(pe, P, " "); na = split(aa, A, " ") }
+  victims=$(ps -Ao pid=,ucomm=,args= 2>/dev/null | awk -v cp="$KILL_COMM" -v pe="$KILL_PYEXE" -v ak="$KILL_ARGS" -v aa="$KILL_ARGS_ALL" -v ka="$KILL_ARGS_ANY" '
+    BEGIN { nc = split(cp, C, " "); npe = split(pe, P, " "); na = split(aa, A, " "); nka = split(ka, KA, " ") }
     {
       pid = $1; comm = $2
       args = ""
@@ -98,6 +99,9 @@ kill_extra_procs() {
       if (!hit && ak != "" && tolower(comm) ~ /^python/) {
         hit = (index(args, ak) > 0)
         for (i = 1; i <= na && hit; i++) if (index(args, A[i]) == 0) hit = 0
+      }
+      if (!hit && ka != "") {
+        for (i = 1; i <= nka && !hit; i++) if (KA[i] != "" && index(args, KA[i]) > 0) hit = 1
       }
       if (hit) print pid "\t" comm "\t" args
     }')

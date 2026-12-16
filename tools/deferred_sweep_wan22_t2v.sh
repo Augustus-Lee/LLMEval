@@ -58,11 +58,12 @@ KILL_MEM_SKIP_COMM="${KILL_MEM_SKIP_COMM:-sshd* launchd kernel_task powermetrics
 # 起 ComfyUI 前的内存/swap 门禁。macOS 无法主动释放 swap（没有 swapoff，删 swapfile 会崩），
 # 不达标只能等或重启，所以默认「阻断」而不是硬启动，避免再次出现脏起点换页污染。
 MEM_GATE="${MEM_GATE:-1}"                          # 1=不达标即终止；0=仅告警继续；dry=只检查不阻断
-# 门禁主次：available 是主门禁——它直接决定评测期间会不会发生换页；
-# swap used 只是「内存压力历史」的体现：kill 掉大户后残留的多为孤儿页（进程已死，
-# 不会再被换回），available 充足时评测也不会新增换出，故 swap 只做宽松的极端保护。
-MIN_AVAIL_GIB="${MIN_AVAIL_GIB:-40}"               # available 下限（主门禁；生视频模型常驻约 41G）
-MAX_SWAP_USED_MB="${MAX_SWAP_USED_MB:-16384}"      # swap 已用上限（宽松兜底；swap 文件本身不会自动删除）
+# 门禁口径：常驻内存（wired，不可换出）+ swap used 两者都达标才启动。
+# wired < RESIDENT_MAX_GIB 说明机器上没有被锁死的大块内存，评测模型（约 41G）加载后不会换页；
+# swap used 高说明系统刚经历内存压力，残留页在评测期间可能被换回抢占带宽，故一并卡阈值。
+# available 只写日志供排查，不参与阻断。
+RESIDENT_MAX_GIB="${RESIDENT_MAX_GIB:-10}"         # 常驻内存（wired）上限
+MAX_SWAP_USED_MB="${MAX_SWAP_USED_MB:-16384}"      # swap 已用上限（16G）
 MEM_GATE_WAIT_S="${MEM_GATE_WAIT_S:-1800}"         # 不达标时最多等待秒数（kill 后等内核回收）
 MEM_GATE_POLL_S="${MEM_GATE_POLL_S:-30}"           # 轮询间隔秒
 
@@ -173,6 +174,14 @@ read_swap_used_mb() {
   sysctl -n vm.swapusage 2>/dev/null | sed -n 's/.*used = \([0-9.]*\)M.*/\1/p' | head -1
 }
 
+read_resident_gib() {
+  # 常驻内存 = wired（不可换出页）。vm_stat 的 Pages wired down。
+  vm_stat 2>/dev/null | awk '
+    /page size of/ {for(i=1;i<=NF;i++) if($i ~ /^[0-9]+$/) {ps=$i; break}}
+    /^Pages wired down/ {v=$NF; gsub(/[^0-9]/,"",v); wired=v}
+    END {if (ps>0) printf "%.2f", wired*ps/1073741824; else printf ""}'
+}
+
 read_avail_gib() {
   # 与 monitor_machine.py 的 available_gib_approx 同口径：free + inactive + purgeable
   vm_stat 2>/dev/null | awk '
@@ -253,16 +262,17 @@ EOF
 }
 
 mem_swap_gate() {
-  local waited=0 swap avail
+  local waited=0 swap resident avail
   while :; do
     swap=$(read_swap_used_mb)
+    resident=$(read_resident_gib)
     avail=$(read_avail_gib)
-    if [ -n "$swap" ] && [ -n "$avail" ] \
-       && awk "BEGIN{exit !($avail >= $MIN_AVAIL_GIB && $swap <= $MAX_SWAP_USED_MB)}"; then
-      log "内存门禁通过: available=${avail}GiB(>=${MIN_AVAIL_GIB}) swap_used=${swap}MB(<=${MAX_SWAP_USED_MB})"
+    if [ -n "$swap" ] && [ -n "$resident" ] \
+       && awk "BEGIN{exit !($resident < $RESIDENT_MAX_GIB && $swap <= $MAX_SWAP_USED_MB)}"; then
+      log "内存门禁通过: 常驻(wired)=${resident}GiB(<${RESIDENT_MAX_GIB}) swap_used=${swap}MB(<=${MAX_SWAP_USED_MB}) ｜ 参考 available=${avail}GiB"
       return 0
     fi
-    log "内存门禁未达标: available=${avail}GiB(需>=${MIN_AVAIL_GIB}) swap_used=${swap}MB(需<=${MAX_SWAP_USED_MB})，已等 ${waited}s"
+    log "内存门禁未达标: 常驻(wired)=${resident}GiB(需<${RESIDENT_MAX_GIB}) swap_used=${swap}MB(需<=${MAX_SWAP_USED_MB}) ｜ 参考 available=${avail}GiB，已等 ${waited}s"
     # dry / 0：只检查一次，不等待、不再清理，立即返回（避免 dry 模式误触发 kill）
     if [ "$MEM_GATE" = "dry" ]; then
       log "内存门禁: dry 模式，只检查不阻断"
@@ -279,7 +289,7 @@ mem_swap_gate() {
     kill_by_mem_procs
   done
   log "ERROR: 内存/swap 门禁超时未达标，终止（不启动 ComfyUI/sweep）"
-  log "  当前 available=${avail}GiB / swap_used=${swap}MB，已等待 ${waited}s 仍未达标。"
+  log "  当前 常驻(wired)=${resident}GiB / swap_used=${swap}MB / available=${avail}GiB，已等待 ${waited}s 仍未达标。"
   log "  处置建议（按顺序）："
   log "   1) 手动停掉剩余大内存服务后重跑本任务——脚本会 kill 大户并轮询等待，无需重启；"
   log "   2) 仍不达标再考虑重启机器（macOS 无法主动释放 swap，swap 文件只有重启才回收）。"

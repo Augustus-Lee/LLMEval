@@ -58,12 +58,13 @@ KILL_MEM_SKIP_COMM="${KILL_MEM_SKIP_COMM:-sshd* launchd kernel_task powermetrics
 # 起 ComfyUI 前的内存/swap 门禁。macOS 无法主动释放 swap（没有 swapoff，删 swapfile 会崩），
 # 不达标只能等或重启，所以默认「阻断」而不是硬启动，避免再次出现脏起点换页污染。
 MEM_GATE="${MEM_GATE:-1}"                          # 1=不达标即终止；0=仅告警继续；dry=只检查不阻断
-# 门禁口径：常驻内存（wired，不可换出）+ swap used 两者都达标才启动。
-# wired < RESIDENT_MAX_GIB 说明机器上没有被锁死的大块内存，评测模型（约 41G）加载后不会换页；
-# swap used 高说明系统刚经历内存压力，残留页在评测期间可能被换回抢占带宽，故一并卡阈值。
-# available 只写日志供排查，不参与阻断。
+# 门禁口径：常驻内存（wired）、swap used、available 三项同时达标才启动。
+# - wired < RESIDENT_MAX_GIB：机器上没有被锁死的大块内存，评测模型（约 41G）加载后不会换页；
+# - swap used <= MAX_SWAP_USED_MB：残留换出页少，评测期间不会被换回抢占带宽；
+# - available > MIN_AVAIL_GIB：真正可用的内存（free+inactive+purgeable）留足模型加载空间。
 RESIDENT_MAX_GIB="${RESIDENT_MAX_GIB:-10}"         # 常驻内存（wired）上限
 MAX_SWAP_USED_MB="${MAX_SWAP_USED_MB:-16384}"      # swap 已用上限（16G）
+MIN_AVAIL_GIB="${MIN_AVAIL_GIB:-30}"               # available 下限（30G）
 MEM_GATE_WAIT_S="${MEM_GATE_WAIT_S:-1800}"         # 不达标时最多等待秒数（kill 后等内核回收）
 MEM_GATE_POLL_S="${MEM_GATE_POLL_S:-30}"           # 轮询间隔秒
 
@@ -267,12 +268,12 @@ mem_swap_gate() {
     swap=$(read_swap_used_mb)
     resident=$(read_resident_gib)
     avail=$(read_avail_gib)
-    if [ -n "$swap" ] && [ -n "$resident" ] \
-       && awk "BEGIN{exit !($resident < $RESIDENT_MAX_GIB && $swap <= $MAX_SWAP_USED_MB)}"; then
-      log "内存门禁通过: 常驻(wired)=${resident}GiB(<${RESIDENT_MAX_GIB}) swap_used=${swap}MB(<=${MAX_SWAP_USED_MB}) ｜ 参考 available=${avail}GiB"
+    if [ -n "$swap" ] && [ -n "$resident" ] && [ -n "$avail" ] \
+       && awk "BEGIN{exit !($resident < $RESIDENT_MAX_GIB && $swap <= $MAX_SWAP_USED_MB && $avail > $MIN_AVAIL_GIB)}"; then
+      log "内存门禁通过: 常驻(wired)=${resident}GiB(<${RESIDENT_MAX_GIB}) swap_used=${swap}MB(<=${MAX_SWAP_USED_MB}) available=${avail}GiB(>${MIN_AVAIL_GIB})"
       return 0
     fi
-    log "内存门禁未达标: 常驻(wired)=${resident}GiB(需<${RESIDENT_MAX_GIB}) swap_used=${swap}MB(需<=${MAX_SWAP_USED_MB}) ｜ 参考 available=${avail}GiB，已等 ${waited}s"
+    log "内存门禁未达标: 常驻(wired)=${resident}GiB(需<${RESIDENT_MAX_GIB}) swap_used=${swap}MB(需<=${MAX_SWAP_USED_MB}) available=${avail}GiB(需>${MIN_AVAIL_GIB})，已等 ${waited}s"
     # dry / 0：只检查一次，不等待、不再清理，立即返回（避免 dry 模式误触发 kill）
     if [ "$MEM_GATE" = "dry" ]; then
       log "内存门禁: dry 模式，只检查不阻断"

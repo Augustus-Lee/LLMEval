@@ -32,7 +32,7 @@
     python tools/resource_stressor.py --kind cpu --target 50 --duration 60 --status-file /tmp/stress.jsonl
     python tools/resource_stressor.py --kind memory --target 60 --baseline-mem-gib 22 --status-file /tmp/stress.jsonl
     python tools/resource_stressor.py --kind gpu --target 40 --gpu-duty 0.4 --status-file /tmp/stress.jsonl
-    python tools/resource_stressor.py --kind bandwidth --target 30 --theoretical-bandwidth-gb-s 273 --status-file /tmp/stress.jsonl
+    python tools/resource_stressor.py --kind bandwidth --target 30 --theoretical-bandwidth-gb-s 307 --status-file /tmp/stress.jsonl
     python tools/resource_stressor.py --kind bandwidth --target 40 --bandwidth-mode mixed --status-file /tmp/stress.jsonl
     python tools/resource_stressor.py --kind cpu --target 50 --dry-run
 

@@ -48,7 +48,7 @@
 | 1 | baseline | 0 | 无任何 stressor 对照基线 |
 | 2–5 | cpu | 20/40/60/80 | 整机 CPU used%（闭环 PID，`--reserve-cores 2`） |
 | 6–9 | gpu | 20/40/60/80 | GPU duty%（带宽+算力混合内核，**不是利用率**） |
-| 10–13 | bandwidth | 20/40/60/80 | 理论 273 GB/s 百分比（`--bandwidth-mode mixed`，校准曲线反推） |
+| 10–13 | bandwidth | 20/40/60/80 | 理论 307 GB/s 百分比（`--bandwidth-mode mixed`，校准曲线反推） |
 
 ## 1. 阶段 0：前置检查（只读 R0）
 

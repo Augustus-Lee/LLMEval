@@ -34,7 +34,7 @@ TIERS = (20, 40, 60, 80)
 RESOURCE_LABEL = {"cpu": "CPU", "gpu": "GPU", "bandwidth": "带宽"}
 SECTION_TITLE = {"cpu": "CPU 资源竞争", "gpu": "GPU 资源竞争", "bandwidth": "带宽竞争"}
 SERIES_COLOR = {"cpu": "#2563eb", "gpu": "#059669", "bandwidth": "#d97706"}
-THEORETICAL_BW_GB_S = 273.0
+THEORETICAL_BW_GB_S = 307.0
 
 # (展示名, 指标 key, 单位, 小数位)
 IMPACT_ROWS: Tuple[Tuple[str, str, str, int], ...] = (
@@ -61,7 +61,7 @@ STRESS_ROWS: Dict[str, Tuple[Tuple[str, str, str, int], ...]] = {
     "cpu": (("stressor 达成 CPU%", "str_cpu_percent", "%", 1),),
     "gpu": (("stressor gpu_duty（门控常量）", "str_gpu_duty", "duty", 2),),
     "bandwidth": (("实测带宽", "str_bw_gb_s", "GB/s", 1),
-                  ("带宽占比率(实测/273)", "str_bw_ratio_pct", "%", 1)),
+                  ("带宽占比率(实测/307)", "str_bw_ratio_pct", "%", 1)),
 }
 # 影响指标增量图的面板（key, 标题, 单位, 小数位）
 IMPACT_PANELS: Tuple[Tuple[str, str, str, int], ...] = (
@@ -375,7 +375,7 @@ def build_markdown(root: Path, data: Dict[str, Dict[int, Dict[str, Any]]],
       "对应增量会被抬高；`去噪单步 p50` 对此不敏感，可对照看。")
     A("- GPU 档的 `stressor gpu_duty` 是门控常量（每档 +0.20），不是实测 GPU 算力占用；"
       "Apple Silicon 没有 ALU 占用率计数器，压测实际占走多少算力本轮无法验证。")
-    A("- 带宽档实测只到目标的 50–64%（占 273 GB/s 理论值的 9.9% / 22.4% / 33.7% / 51.1%），"
+    A("- 带宽档实测只到目标的 50–64%（占 307 GB/s 理论值的 9.9% / 22.4% / 33.7% / 51.1%），"
       "档位标签高估了实际带宽压力。")
     A("- `swap 增量` 是生成窗口内 `swap used` 的末值 − 首值，不是整档的 sysmem 差分。")
     return "\n".join(L) + "\n"
@@ -420,7 +420,7 @@ def main() -> int:
     for dim, key, title, unit, nd in (
             ("cpu", "str_cpu_percent", "CPU：stressor 达成 CPU% 增量", "%", 1),
             ("gpu", "str_gpu_duty", "GPU：stressor gpu_duty 增量（门控常量）", "duty", 2),
-            ("bandwidth", "str_bw_ratio_pct", "带宽：占比率(实测/273) 增量", "%", 1)):
+            ("bandwidth", "str_bw_ratio_pct", "带宽：占比率(实测/307) 增量", "%", 1)):
         inc = compute_increments(data, key)[dim]
         stress_panels.append({
             "title": title, "unit": unit, "nd": nd, "groups": groups,

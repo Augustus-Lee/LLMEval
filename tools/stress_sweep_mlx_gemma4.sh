@@ -85,7 +85,7 @@ run_dim() {
           stressor_pid=$! ;;
         bandwidth)
           "$PY" tools/resource_stressor.py --kind bandwidth --target "$tier" \
-            --theoretical-bandwidth-gb-s 273 --calibration-file results/bandwidth_calibration_clean.json \
+            --theoretical-bandwidth-gb-s 307 --calibration-file results/bandwidth_calibration_clean.json \
             --duration 0 --status-file "$unit/stressor_status.jsonl" > "$unit/stressor.log" 2>&1 &
           stressor_pid=$! ;;
         memory)

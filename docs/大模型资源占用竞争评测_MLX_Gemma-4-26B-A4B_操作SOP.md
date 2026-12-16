@@ -61,7 +61,7 @@
 | 1 | baseline | 0 | shard_01_fixed | 无任何 stressor，正常表现对照 |
 | 2~5 | cpu | 20/40/60/80 | shard_01_fixed | 整机 CPU used%，闭环 PID |
 | 6~9 | gpu | 20/40/60/80 | shard_01_fixed | GPU duty%（带宽+算力混合内核），不是利用率 |
-| 10~13 | bandwidth | 20/40/60/80 | shard_01_fixed | 理论 273 GB/s 的百分比，用校准曲线反推 worker |
+| 10~13 | bandwidth | 20/40/60/80 | shard_01_fixed | 理论 307 GB/s 的百分比，用校准曲线反推 worker |
 
 ## 0.7 产物目录约定
 

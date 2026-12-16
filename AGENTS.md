@@ -22,7 +22,7 @@
   - `baseline 0`：无 stressor 对照；
   - `cpu 20/40/60/80`：整机 CPU used% 闭环；
   - `gpu 20/40/60/80`：GPU duty%（带宽+算力混合内核）；
-  - `bandwidth 20/40/60/80`：理论 273 GB/s 百分比。
+  - `bandwidth 20/40/60/80`：理论 307 GB/s（M5 Pro）百分比；M4 Pro 为 273 GB/s。
 - 核心脚本：
   - `tools/resource_stressor.py`
   - `tools/run_contention_bench.py`

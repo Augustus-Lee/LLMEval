@@ -34,7 +34,7 @@ METRICS = [
     ("e2e", "e2e_s", "端到端时延 E2E vs 档位", "E2E (s)", lambda v: f"{v:.2f} s"),
 ]
 
-THEORETICAL_BANDWIDTH_GB_S = 273.0
+THEORETICAL_BANDWIDTH_GB_S = 307.0
 EFFECTIVE_DECODE_BYTES_PER_TOKEN_GB = 4.56
 
 DATASET_ORDER = ["gpqa", "mmlupro", "math500", "arcc", "gsm8k", "mmlu"]

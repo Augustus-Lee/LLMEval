@@ -22,7 +22,7 @@
     --tiers 0,10,20,30,50,60,80 \
     --bench-args "--engine splash-qwen38 --query-source 882 --concurrency 1 --mode stream --limit-per-dataset 5" \
     --monitor-args "--powermetrics-file /tmp/powermetrics.txt --follow-powermetrics" \
-    --baseline-mem-gib 22 --theoretical-bandwidth-gb-s 273
+    --baseline-mem-gib 22 --theoretical-bandwidth-gb-s 307
 
   python tools/run_contention_bench.py ... --dry-run   # 只打印矩阵与命令，不执行
 

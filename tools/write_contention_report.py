@@ -29,7 +29,7 @@ RESOURCES = ["cpu", "gpu", "bandwidth", "memory"]
 RESOURCE_LABEL = {
     "cpu": "CPU target used %",
     "gpu": "GPU stressor duty %",
-    "bandwidth": "Bandwidth target % of 273 GB/s",
+    "bandwidth": "Bandwidth target % of 307 GB/s",
     "memory": "Machine memory used %",
 }
 METRIC_SPECS = {

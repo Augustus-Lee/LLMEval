@@ -19,7 +19,8 @@
 #       powermetrics 不动）→ preflight → 启动 ComfyUI(8188) → 等 /system_stats ready(≤300s)
 #       → 后台启动 stress_sweep_t2v.sh → 记录 PID 后 watcher 退出。
 #
-# 清场里的「其它占内存常驻进程」（Splash 文本线服务、pair-bench 的 nvpair-* 等）由 KILL_EXTRA 控制：
+# 清场里的「其它占内存常驻进程」（Splash 文本线服务、pair-bench 的 nvpair-*、llama-server、
+# mlx_lm.server 等）由 KILL_EXTRA 控制：
 #   1（默认）按名单停；0 = 不动；dry = 只打印将要停的进程（预览）。
 #   只按「进程短名精确/前缀」或「python 进程 + 命令行关键字」匹配，不做整条命令行模糊匹配；
 #   本脚本自身及其祖先进程链（ssh 会话等）一律跳过，sshd / launchd / powermetrics 永不碰。
@@ -39,7 +40,8 @@ COMFY_ARGS="${COMFY_ARGS:---fast-disk --cache-none}"
 
 # 清场时额外要停的常驻进程（占内存、与本次生视频评测无关）
 KILL_EXTRA="${KILL_EXTRA:-1}"                       # 1 = 按名单停；0 = 不动；dry = 只预览
-KILL_COMM="${KILL_COMM:-splash nvpair-*}"           # 进程短名（ucomm），支持 nvpair-* 前缀通配
+KILL_COMM="${KILL_COMM:-splash nvpair-* llama-server}"  # 进程短名（ucomm），支持 nvpair-* 前缀通配
+KILL_PYEXE="${KILL_PYEXE:-mlx_lm.server}"           # python 进程 args 含这些可执行名任一即命中（空格分隔）
 KILL_ARGS="${KILL_ARGS:--m server.server}"          # python 进程的命令行需包含（用 -m 形式降低误命中）
 KILL_ARGS_ALL="${KILL_ARGS_ALL:-splash}"            # ……并且同时包含这些关键字
 # 默认不动的（容易断会话 / 丢界面状态，需要时显式加进 KILL_COMM 或 KILL_ARGS）：
@@ -60,8 +62,8 @@ kill_extra_procs() {
     pid="$ppid"
   done
   local victims pids="" vpid vcomm vargs
-  victims=$(ps -Ao pid=,ucomm=,args= 2>/dev/null | awk -v cp="$KILL_COMM" -v ak="$KILL_ARGS" -v aa="$KILL_ARGS_ALL" '
-    BEGIN { nc = split(cp, C, " "); na = split(aa, A, " ") }
+  victims=$(ps -Ao pid=,ucomm=,args= 2>/dev/null | awk -v cp="$KILL_COMM" -v pe="$KILL_PYEXE" -v ak="$KILL_ARGS" -v aa="$KILL_ARGS_ALL" '
+    BEGIN { nc = split(cp, C, " "); npe = split(pe, P, " "); na = split(aa, A, " ") }
     {
       pid = $1; comm = $2
       args = ""
@@ -71,6 +73,9 @@ kill_extra_procs() {
         p = C[i]
         if (p ~ /\*$/) { pre = substr(p, 1, length(p) - 1); if (index(comm, pre) == 1) hit = 1 }
         else if (comm == p) hit = 1
+      }
+      if (!hit && pe != "" && tolower(comm) ~ /^python/) {
+        for (i = 1; i <= npe && !hit; i++) if (P[i] != "" && index(args, P[i]) > 0) hit = 1
       }
       if (!hit && ak != "" && tolower(comm) ~ /^python/) {
         hit = (index(args, ak) > 0)

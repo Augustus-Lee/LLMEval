@@ -47,6 +47,22 @@ KILL_ARGS_ALL="${KILL_ARGS_ALL:-splash}"            # ……并且同时包含�
 # 默认不动的（容易断会话 / 丢界面状态，需要时显式加进 KILL_COMM 或 KILL_ARGS）：
 #   UURemote（远程桌面）、DeepSeek Harness、qwen_image_mcp.py
 
+# 内存大户兜底清理：名单之外，凡逻辑内存 >= KILL_MEM_MB 的进程一律停掉。
+# 判定口径必须用 top 的 MEM 列——Apple Silicon 上 ps 的 rss 只算 CPU 驻留页，
+# 模型权重在统一内存/GPU 里，实测 llama-server 的 ps rss 仅 2.6MB 而 top MEM 为 33G。
+KILL_BY_MEM="${KILL_BY_MEM:-1}"                    # 1=按内存阈值兜底停；0=关闭；dry=只预览
+KILL_MEM_MB="${KILL_MEM_MB:-2048}"                 # >= 该 MB 视为内存大户
+# 保护名单（支持 * 前缀通配）：会话/桌面/采样类，kill 会断远控或掉登录，默认不动
+KILL_MEM_SKIP_COMM="${KILL_MEM_SKIP_COMM:-sshd* launchd kernel_task powermetrics WindowServer loginwindow Finder Terminal Screen* UURemote* DeepSeek* mds* distnoted*}"
+
+# 起 ComfyUI 前的内存/swap 门禁。macOS 无法主动释放 swap（没有 swapoff，删 swapfile 会崩），
+# 不达标只能等或重启，所以默认「阻断」而不是硬启动，避免再次出现脏起点换页污染。
+MEM_GATE="${MEM_GATE:-1}"                          # 1=不达标即终止；0=仅告警继续；dry=只检查不阻断
+MIN_AVAIL_GIB="${MIN_AVAIL_GIB:-45}"               # available 下限（生视频模型常驻约 41G）
+MAX_SWAP_USED_MB="${MAX_SWAP_USED_MB:-2048}"       # swap 已用上限
+MEM_GATE_WAIT_S="${MEM_GATE_WAIT_S:-600}"          # 不达标时最多等待秒数
+MEM_GATE_POLL_S="${MEM_GATE_POLL_S:-30}"           # 轮询间隔秒
+
 kill_extra_procs() {
   case "$KILL_EXTRA" in
     1|yes|on|dry) : ;;
@@ -124,6 +140,141 @@ EOF
     waited=$((waited + 1))
   done
   log "清场(其它进程)完成"
+}
+
+_comm_in_list() {
+  # $1=comm  $2=空格分隔列表（支持 * 结尾的前缀通配）
+  local c="$1" item p
+  for item in $2; do
+    case "$item" in
+      *\*) p="${item%\*}"; case "$c" in "$p"*) return 0 ;; esac ;;
+      *) [ "$c" = "$item" ] && return 0 ;;
+    esac
+  done
+  return 1
+}
+
+_mem_to_mb() {
+  # top MEM 列（33G / 3997M / 512K / 纯数字）-> MB
+  local v="$1" u n
+  u=$(printf '%s' "$v" | sed 's/[0-9.]//g')
+  n=$(printf '%s' "$v" | sed 's/[^0-9.]//g')
+  case "$u" in
+    G|g) awk "BEGIN{printf \"%d\", $n*1024}" ;;
+    K|k) awk "BEGIN{printf \"%d\", $n/1024}" ;;
+    *)   awk "BEGIN{printf \"%d\", $n}" ;;
+  esac
+}
+
+read_swap_used_mb() {
+  sysctl -n vm.swapusage 2>/dev/null | sed -n 's/.*used = \([0-9.]*\)M.*/\1/p' | head -1
+}
+
+read_avail_gib() {
+  # 与 monitor_machine.py 的 available_gib_approx 同口径：free + inactive + purgeable
+  vm_stat 2>/dev/null | awk '
+    /page size of/ {for(i=1;i<=NF;i++) if($i ~ /^[0-9]+$/) {ps=$i; break}}
+    /^Pages free/ {v=$NF; gsub(/[^0-9]/,"",v); free=v}
+    /^Pages inactive/ {v=$NF; gsub(/[^0-9]/,"",v); inact=v}
+    /^Pages purgeable/ {v=$NF; gsub(/[^0-9]/,"",v); purg=v}
+    END {if (ps>0) printf "%.2f", (free+inact+purg)*ps/1073741824; else printf ""}'
+}
+
+kill_by_mem_procs() {
+  case "$KILL_BY_MEM" in
+    1|yes|on|dry) : ;;
+    *) log "清场(内存大户): KILL_BY_MEM=${KILL_BY_MEM}，跳过"; return 0 ;;
+  esac
+  case "$KILL_MEM_MB" in
+    ""|0) log "清场(内存大户): KILL_MEM_MB=${KILL_MEM_MB}，跳过"; return 0 ;;
+  esac
+  # 本脚本自身 + 祖先进程链（ssh 会话 / nohup 等）一律跳过
+  local skip=" $$ " pid ppid
+  pid=$$
+  while [ -n "$pid" ] && [ "$pid" != "0" ] && [ "$pid" != "1" ]; do
+    ppid=$(ps -o ppid= -p "$pid" 2>/dev/null | tr -d ' ')
+    [ -n "$ppid" ] || break
+    skip="$skip$ppid "
+    pid="$ppid"
+  done
+  local rows pids="" vpid vmem vmb vcomm vargs
+  rows=$(top -l 1 -o mem -n 40 -stats pid,mem 2>/dev/null \
+    | awk '$1 ~ /^[0-9]+$/ && $2 ~ /^[0-9.]+[KMGkmg]?$/ {print $1"\t"$2}')
+  [ -n "$rows" ] || { log "清场(内存大户): top 未取到进程列表，跳过"; return 0; }
+  while IFS="$(printf '\t')" read -r vpid vmem; do
+    [ -n "$vpid" ] || continue
+    case "$skip" in *" $vpid "*) continue ;; esac
+    vmb=$(_mem_to_mb "$vmem")
+    [ -n "$vmb" ] || continue
+    [ "$vmb" -ge "$KILL_MEM_MB" ] 2>/dev/null || continue
+    vcomm=$(ps -o ucomm= -p "$vpid" 2>/dev/null | tr -d ' ')
+    [ -n "$vcomm" ] || continue
+    vargs=$(ps -o command= -p "$vpid" 2>/dev/null | cut -c1-120)
+    if _comm_in_list "$vcomm" "$KILL_MEM_SKIP_COMM"; then
+      log "清场(内存大户): 保护 PID=$vpid COMM=$vcomm MEM=${vmb}MB（会话/桌面/采样，不动）"
+      continue
+    fi
+    pids="$pids$vpid "
+    log "清场(内存大户): PID=$vpid COMM=$vcomm MEM=${vmb}MB CMD=$vargs"
+  done <<EOF
+$rows
+EOF
+  if [ -z "$pids" ]; then
+    log "清场(内存大户): 无可停进程"
+    return 0
+  fi
+  if [ "$KILL_BY_MEM" = "dry" ]; then
+    log "清场(内存大户): dry 模式，未发送信号（将停:${pids}）"
+    return 0
+  fi
+  for pid in $pids; do kill "$pid" 2>/dev/null; done
+  log "清场(内存大户): 已发送 SIGTERM 到:${pids}，等待 15s"
+  local waited=0 alive
+  while :; do
+    alive=0
+    for pid in $pids; do kill -0 "$pid" 2>/dev/null && alive=1; done
+    [ "$alive" = "0" ] && break
+    if [ "$waited" -ge 15 ]; then
+      for pid in $pids; do
+        if kill -0 "$pid" 2>/dev/null; then
+          log "清场(内存大户): PID=$pid TERM 未退出，升级 SIGKILL"
+          kill -9 "$pid" 2>/dev/null
+        fi
+      done
+      break
+    fi
+    sleep 1
+    waited=$((waited + 1))
+  done
+  log "清场(内存大户)完成"
+}
+
+mem_swap_gate() {
+  local waited=0 swap avail
+  while :; do
+    swap=$(read_swap_used_mb)
+    avail=$(read_avail_gib)
+    if [ -n "$swap" ] && [ -n "$avail" ] \
+       && awk "BEGIN{exit !($avail >= $MIN_AVAIL_GIB && $swap <= $MAX_SWAP_USED_MB)}"; then
+      log "内存门禁通过: available=${avail}GiB(>=${MIN_AVAIL_GIB}) swap_used=${swap}MB(<=${MAX_SWAP_USED_MB})"
+      return 0
+    fi
+    log "内存门禁未达标: available=${avail}GiB(需>=${MIN_AVAIL_GIB}) swap_used=${swap}MB(需<=${MAX_SWAP_USED_MB})，已等 ${waited}s"
+    [ "$waited" -ge "$MEM_GATE_WAIT_S" ] && break
+    sleep "$MEM_GATE_POLL_S"
+    waited=$((waited + MEM_GATE_POLL_S))
+  done
+  if [ "$MEM_GATE" = "dry" ]; then
+    log "内存门禁: dry 模式，不阻断（当前未达标）"
+    return 0
+  fi
+  if [ "$MEM_GATE" = "0" ]; then
+    log "WARN: 内存/swap 未达标但 MEM_GATE=0，继续启动（可能发生换页污染）"
+    return 0
+  fi
+  log "ERROR: 内存/swap 门禁超时未达标，终止（不启动 ComfyUI/sweep）"
+  log "  macOS 无法主动释放 swap；请先重启机器（swap 归零）后再启动本任务"
+  return 1
 }
 
 MODEL_NAME="${MODEL_NAME:-Wan2.2-T2V-A14B}"
@@ -225,7 +376,10 @@ fi
 
 # 2.3 其它占内存的常驻进程（Splash / pair-bench 等），在起 ComfyUI 之前停掉
 kill_extra_procs
+# 2.4 内存大户兜底：名单之外仍占大内存的进程一律停（会话/桌面/采样类受保护）
+kill_by_mem_procs
 log "清场后内存: $(top -l 1 -n 0 | grep '^PhysMem' | sed 's/  */ /g')"
+log "清场后 swap: $(sysctl -n vm.swapusage 2>/dev/null)"
 
 # ---------------- 3) preflight ----------------
 ok=1
@@ -263,6 +417,13 @@ if [ "$ok" != "1" ]; then
   exit 1
 fi
 log "preflight 通过"
+
+# ---------------- 3.5) 内存/swap 门禁 ----------------
+# 不达标就终止，避免带脏 swap 启动导致换页污染（历史多次因此污染 baseline/bandwidth 档）
+if ! mem_swap_gate; then
+  log "因内存/swap 门禁未通过而终止，现场保留待查"
+  exit 1
+fi
 
 # ---------------- 4) 启动 ComfyUI ----------------
 TS=$(date +%Y%m%d_%H%M%S)

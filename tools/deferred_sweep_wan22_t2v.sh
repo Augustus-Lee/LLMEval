@@ -58,8 +58,11 @@ KILL_MEM_SKIP_COMM="${KILL_MEM_SKIP_COMM:-sshd* launchd kernel_task powermetrics
 # 起 ComfyUI 前的内存/swap 门禁。macOS 无法主动释放 swap（没有 swapoff，删 swapfile 会崩），
 # 不达标只能等或重启，所以默认「阻断」而不是硬启动，避免再次出现脏起点换页污染。
 MEM_GATE="${MEM_GATE:-1}"                          # 1=不达标即终止；0=仅告警继续；dry=只检查不阻断
-MIN_AVAIL_GIB="${MIN_AVAIL_GIB:-45}"               # available 下限（生视频模型常驻约 41G）
-MAX_SWAP_USED_MB="${MAX_SWAP_USED_MB:-4096}"       # swap 已用上限（swap 文件本身不会自动删除，只看 used）
+# 门禁主次：available 是主门禁——它直接决定评测期间会不会发生换页；
+# swap used 只是「内存压力历史」的体现：kill 掉大户后残留的多为孤儿页（进程已死，
+# 不会再被换回），available 充足时评测也不会新增换出，故 swap 只做宽松的极端保护。
+MIN_AVAIL_GIB="${MIN_AVAIL_GIB:-40}"               # available 下限（主门禁；生视频模型常驻约 41G）
+MAX_SWAP_USED_MB="${MAX_SWAP_USED_MB:-16384}"      # swap 已用上限（宽松兜底；swap 文件本身不会自动删除）
 MEM_GATE_WAIT_S="${MEM_GATE_WAIT_S:-1800}"         # 不达标时最多等待秒数（kill 后等内核回收）
 MEM_GATE_POLL_S="${MEM_GATE_POLL_S:-30}"           # 轮询间隔秒
 

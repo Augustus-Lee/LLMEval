@@ -59,8 +59,8 @@ KILL_MEM_SKIP_COMM="${KILL_MEM_SKIP_COMM:-sshd* launchd kernel_task powermetrics
 # 不达标只能等或重启，所以默认「阻断」而不是硬启动，避免再次出现脏起点换页污染。
 MEM_GATE="${MEM_GATE:-1}"                          # 1=不达标即终止；0=仅告警继续；dry=只检查不阻断
 MIN_AVAIL_GIB="${MIN_AVAIL_GIB:-45}"               # available 下限（生视频模型常驻约 41G）
-MAX_SWAP_USED_MB="${MAX_SWAP_USED_MB:-2048}"       # swap 已用上限
-MEM_GATE_WAIT_S="${MEM_GATE_WAIT_S:-600}"          # 不达标时最多等待秒数
+MAX_SWAP_USED_MB="${MAX_SWAP_USED_MB:-4096}"       # swap 已用上限（swap 文件本身不会自动删除，只看 used）
+MEM_GATE_WAIT_S="${MEM_GATE_WAIT_S:-1800}"         # 不达标时最多等待秒数（kill 后等内核回收）
 MEM_GATE_POLL_S="${MEM_GATE_POLL_S:-30}"           # 轮询间隔秒
 
 kill_extra_procs() {
@@ -260,20 +260,26 @@ mem_swap_gate() {
       return 0
     fi
     log "内存门禁未达标: available=${avail}GiB(需>=${MIN_AVAIL_GIB}) swap_used=${swap}MB(需<=${MAX_SWAP_USED_MB})，已等 ${waited}s"
+    # dry / 0：只检查一次，不等待、不再清理，立即返回（避免 dry 模式误触发 kill）
+    if [ "$MEM_GATE" = "dry" ]; then
+      log "内存门禁: dry 模式，只检查不阻断"
+      return 0
+    fi
+    if [ "$MEM_GATE" = "0" ]; then
+      log "WARN: 内存/swap 未达标但 MEM_GATE=0，继续启动（可能发生换页污染）"
+      return 0
+    fi
     [ "$waited" -ge "$MEM_GATE_WAIT_S" ] && break
     sleep "$MEM_GATE_POLL_S"
     waited=$((waited + MEM_GATE_POLL_S))
+    # 等待期间再清一次：可能有进程没死透、或等待期间又起了新的内存大户
+    kill_by_mem_procs
   done
-  if [ "$MEM_GATE" = "dry" ]; then
-    log "内存门禁: dry 模式，不阻断（当前未达标）"
-    return 0
-  fi
-  if [ "$MEM_GATE" = "0" ]; then
-    log "WARN: 内存/swap 未达标但 MEM_GATE=0，继续启动（可能发生换页污染）"
-    return 0
-  fi
   log "ERROR: 内存/swap 门禁超时未达标，终止（不启动 ComfyUI/sweep）"
-  log "  macOS 无法主动释放 swap；请先重启机器（swap 归零）后再启动本任务"
+  log "  当前 available=${avail}GiB / swap_used=${swap}MB，已等待 ${waited}s 仍未达标。"
+  log "  处置建议（按顺序）："
+  log "   1) 手动停掉剩余大内存服务后重跑本任务——脚本会 kill 大户并轮询等待，无需重启；"
+  log "   2) 仍不达标再考虑重启机器（macOS 无法主动释放 swap，swap 文件只有重启才回收）。"
   return 1
 }
 

@@ -11,7 +11,8 @@
 
 口径（docs/Qwen-Image-20B_生图评测方案.md v1.0）：
   * 权重必须显式 --model-path：mflux 0.24.0 的 ``qwen-image`` 别名默认指向 ``Qwen/Qwen-Image-2512``。
-  * 默认 1024x1024 / 30 步 / guidance 4.0 / scheduler linear / negative prompt " " / batch=1。
+  * 默认 1024x1024 / **20 步** / guidance 4.0 / scheduler linear / negative prompt " " / batch=1
+    （2026-12-21 定：性能口径 20 步；30 步数据属旧口径，不可混比）。
   * 每档新进程 → 必冷启动：``model_load_s`` 单列（不进 e2e）；1 张预热图吸收一次性代价；
     逐张 ``first_step_ratio`` + 档级 ``first_image_ratio`` 双判据验证「预热后是否稳态」。
   * 分段计时 = 3 个 hook（encode_prompt / VAEUtil.decode / ImageUtil.to_image）+ 自定义回调；
@@ -611,7 +612,7 @@ def main(argv=None) -> int:
     p.add_argument("--model-revision", default=None, help="权重 revision（记录用）")
     p.add_argument("--quant", default="8bit", help="4bit / 8bit / none（none = 不量化，bf16 直跑）")
     p.add_argument("--resolution", default="1024x1024")
-    p.add_argument("--steps", type=int, default=30)
+    p.add_argument("--steps", type=int, default=20)
     p.add_argument("--guidance", type=float, default=4.0)
     p.add_argument("--scheduler", default="linear")
     p.add_argument("--negative-prompt", default=" ")

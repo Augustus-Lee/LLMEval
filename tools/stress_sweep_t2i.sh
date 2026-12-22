@@ -2,7 +2,7 @@
 # 资源抢占评测（题数驱动）—— Qwen-Image 20B 生图专用版（mflux / MLX，进程内、无服务端口）
 #
 # 基线脚本：tools/stress_sweep_t2v.sh（生视频）。本脚本把「ComfyUI 服务 + HTTP bench」替换为
-# mflux 进程内 harness，评测口径（13 档同题配对 / 单并发 batch=1 / 固定 10 题）与 stressor 参数保持一致。
+# mflux 进程内 harness，评测口径（13 档同题配对 / 单并发 batch=1 / 固定 6 题 / 20 步）与 stressor 参数保持一致。
 #
 # 模型：Qwen-Image 20B 原版（Qwen/Qwen-Image，2025-08）
 #   权重：${MODEL_PATH}（默认 ~/Models/Qwen-Image-8bit，mflux-save 预量化产物）
@@ -10,13 +10,17 @@
 #
 # 前置条件：
 #   1) ~/mflux-bench-venv 就绪（mflux 0.24.0 + mlx；stressor/monitor 也用它）
-#   2) 固定生图 10 题清单 <REPO>/results/t2i_fixed10_v2.jsonl（官方 v2，seed 内联，同题配对）
+#   2) 固定生图 6 题清单 <REPO>/results/t2i_fixed6_v2.jsonl（官方 v2 分层抽样：GenEval 2 + DPG 2 + CVTG 2，
+#      seed 内联，同题配对）；10 题版 results/t2i_fixed10_v2.jsonl 保留，可用 MANIFEST=... 覆盖
 #   3) 带宽校准曲线 ${CALIBRATION_FILE}（机器级共享只读资产；用绝对路径引用，勿复制覆盖）
 #   4) powermetrics 由用户手动启动并 -o 指向 ${PM_FILE}（AI 不代启）
 #
 # 路径全部可用环境变量覆盖（REPO / PY / MANIFEST / CALIBRATION_FILE / ARTIFACT_ROOT / PM_FILE /
 # MODEL_PATH / MODEL_REPO / MODEL_REVISION）。
 #
+# 口径（2026-12-21 定）：1024×1024 / **20 步** / guidance 4.0 / linear / negative " " / DiT 8bit / batch=1；
+#   固定 **6 题**（每评测集 2 条）。性能测试不评画质，20 步 + 6 题把 13 档从 ≈15.7 h 压到 ≈7.2 h；
+#   与 30 步 / 10 题的旧数据**不可混比**（旧数据见 ~/t2i_smoke/out，标为口径 A）。
 # 冷热口径（与生视频不同）：mflux 是进程内模型，**每档新起进程 → 每档必然冷启动**，
 # 所以没有 sweep 级预热条；每档由 bench 自己出 WARMUP 张预热图（不计入统计），再跑 10 张计分图。
 # 档级是否真的进入稳态由 bench 的 run_summary.json（first_image_ratio / tier_is_warm）判定。
@@ -59,7 +63,7 @@ case "$PY" in
   *) _py_resolved="$(command -v "$PY" 2>/dev/null || true)"; [ -n "$_py_resolved" ] && PY="$_py_resolved" ;;
 esac
 
-MANIFEST="${MANIFEST:-$REPO/results/t2i_fixed10_v2.jsonl}"
+MANIFEST="${MANIFEST:-$REPO/results/t2i_fixed6_v2.jsonl}"
 CALIBRATION_FILE="${CALIBRATION_FILE:-$REPO/results/bandwidth_calibration_clean.json}"
 PM_FILE="${PM_FILE:-$MD/powermetrics_qwen_image.txt}"
 MODEL_PATH="${MODEL_PATH:-$HOME/Models/Qwen-Image-8bit}"
@@ -69,7 +73,7 @@ MODEL_REVISION="${MODEL_REVISION:-}"
 # ---------------- 生图口径（13 档必须完全一致）----------------
 QUANT="${QUANT:-8bit}"
 RESOLUTION="${RESOLUTION:-1024x1024}"
-STEPS="${STEPS:-30}"
+STEPS="${STEPS:-20}"
 GUIDANCE="${GUIDANCE:-4.0}"
 SCHEDULER="${SCHEDULER:-linear}"
 NEGATIVE_PROMPT="${NEGATIVE_PROMPT:- }"     # 官方口径：单个空格
@@ -77,7 +81,7 @@ BATCH="${BATCH:-1}"
 WARMUP="${WARMUP:-1}"                      # 每档进程内预热图张数（不计入统计）
 WARM_FIRST_STEP_RATIO="${WARM_FIRST_STEP_RATIO:-1.5}"
 WARM_FIRST_IMAGE_RATIO="${WARM_FIRST_IMAGE_RATIO:-1.5}"
-EXPECT_N="${EXPECT_N:-10}"                 # 清单题数（预热图不计入）
+EXPECT_N="${EXPECT_N:-6}"                  # 清单题数（预热图不计入）
 MONITOR_DURATION="${MONITOR_DURATION:-14400}"
 COOLDOWN_S="${COOLDOWN_S:-60}"             # 档间冷却，利于温度/内存回落
 STOP_ON_FAIL="${STOP_ON_FAIL:-0}"          # 1 = 某档失败即中止整轮
@@ -317,7 +321,7 @@ run_dim() {
   for tier in "$@"; do
     local unit="$OUT/${dim}_${tier}"
     mkdir -p "$unit"
-    log "[unit] ${dim} ${tier} manifest=t2i_fixed10 start $(date +%H:%M:%S)"
+    log "[unit] ${dim} ${tier} manifest=t2i_fixed6 start $(date +%H:%M:%S)"
 
     # 0) 档前内存采样：**只记录**，不等待、不跳过该档
     local gate_info gate_avail gate_wired gate_met
@@ -419,7 +423,7 @@ run_dim() {
       printf '}\n'
     } > "$unit/mem_metrics.json"
 
-    log "[unit] ${dim} ${tier} manifest=t2i_fixed10 end $(date +%H:%M:%S) workload=$n bench_rc=$bench_rc status=$status mem_flags=[${FLAGS_JSON}] gate_met=$gate_met swapin_pages=$d_swapins excess_mean_s=$excess_mean excess_max_s=$excess_max"
+    log "[unit] ${dim} ${tier} manifest=t2i_fixed6 end $(date +%H:%M:%S) workload=$n bench_rc=$bench_rc status=$status mem_flags=[${FLAGS_JSON}] gate_met=$gate_met swapin_pages=$d_swapins excess_mean_s=$excess_mean excess_max_s=$excess_max"
 
     if [ "$status" = "ok" ]; then UNITS_OK=$((UNITS_OK+1)); else UNITS_FAIL=$((UNITS_FAIL+1)); fi
 

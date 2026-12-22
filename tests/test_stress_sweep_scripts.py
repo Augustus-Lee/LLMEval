@@ -185,7 +185,7 @@ class TestT2iSweep(unittest.TestCase):
         self.manifest = self.tmp / "manifest.jsonl"
         self.manifest.write_text(
             "".join(json.dumps({"prompt_id": "p%02d" % i, "prompt": "x %d" % i, "seed": 42 + i}) + "\n"
-                    for i in range(10)), encoding="utf-8")
+                    for i in range(6)), encoding="utf-8")
         self.cal = self.tmp / "cal.json"
         self.cal.write_text('{"workers": [1, 2]}', encoding="utf-8")
         self.artifacts = self.tmp / "artifacts"
@@ -272,7 +272,7 @@ class TestT2iSweep(unittest.TestCase):
         self.assertEqual(o["--model-revision"], "ea93a423")
         self.assertEqual(o["--quant"], "8bit")
         self.assertEqual(o["--resolution"], "1024x1024")
-        self.assertEqual(o["--steps"], "30")
+        self.assertEqual(o["--steps"], "20")
         self.assertEqual(o["--guidance"], "4.0")
         self.assertEqual(o["--scheduler"], "linear")
         self.assertEqual(o["--negative-prompt"], " ")
@@ -282,6 +282,20 @@ class TestT2iSweep(unittest.TestCase):
         self.assertTrue(o["--out"].endswith("/baseline_0/bench"))
         # preflight 必须用 --dry-run 先验清单与口径（不加载权重）
         self.assertEqual(len(self._bench_calls(dry_run=True)), 1)
+
+    def test_default_manifest_steps_and_expect_n(self):
+        # 不覆盖 MANIFEST / EXPECT_N / STEPS：默认必须走 6 题清单 + 20 步
+        env = self._env()
+        for k in ("MANIFEST", "EXPECT_N", "STEPS"):
+            env.pop(k, None)
+        r = subprocess.run(["bash", str(self.SCRIPT)], capture_output=True, text=True,
+                           env=env, cwd=str(ROOT), timeout=180)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        calls = self._bench_calls()
+        self.assertEqual(len(calls), 1, self._calls())
+        o = self._opts(calls[0])
+        self.assertEqual(o["--steps"], "20")
+        self.assertTrue(o["--manifest"].endswith("results/t2i_fixed6_v2.jsonl"), o["--manifest"])
 
     def test_no_sweep_level_prewarm_dir(self):
         # mflux 每档新进程 → 预热图由 bench 在档内出；sweep 不得再有 prewarm 阶段
@@ -299,7 +313,7 @@ class TestT2iSweep(unittest.TestCase):
         self.assertEqual(env["model"]["repo"], "Qwen/Qwen-Image")
         self.assertEqual(env["model"]["revision"], "ea93a423")
         self.assertTrue(any(f["path"].endswith("w.safetensors") for f in env["model"]["files"]))
-        self.assertEqual(env["params"]["steps"], 30)
+        self.assertEqual(env["params"]["steps"], 20)
         self.assertEqual(env["params"]["resolution"], "1024x1024")
         self.assertEqual(env["params"]["warmup"], 1)
         self.assertIsNotNone(env["manifest"]["sha256"])
@@ -316,10 +330,10 @@ class TestT2iSweep(unittest.TestCase):
     def test_aborts_when_manifest_line_count_wrong(self):
         self.manifest.write_text(
             "".join(json.dumps({"prompt_id": "p%02d" % i, "prompt": "x", "seed": i}) + "\n"
-                    for i in range(9)), encoding="utf-8")
+                    for i in range(5)), encoding="utf-8")
         r = self._run()
         self.assertNotEqual(r.returncode, 0)
-        self.assertIn("10", r.stderr + r.stdout)
+        self.assertIn("6", r.stderr + r.stdout)
         self.assertEqual(self._bench_calls(), [])
 
     # ---- 档位 ------------------------------------------------------------

@@ -1,11 +1,13 @@
 # Qwen-Image 20B 生图评测方案（一页版 · 性能口径）
 
-> 版本：**v1.1**｜修订日期：2026-12-21（Asia/Shanghai）｜上一版：v1.0（2026-12-16）
+> 版本：**v1.2**｜修订日期：2026-12-21（Asia/Shanghai）｜上一版：v1.1（2026-12-21）
 > 状态：**权重已就绪 + 冒烟已跑通，待正式 sweep**（v1.0 时为「待评审」）
 > 范围：**只评生图性能**（Qwen-Image 20B 文生图的时延 / 吞吐 / 资源）。质量线（GenEval / DPG-Bench / CVTG-2K 判分）列二期；本期只做**跨档画面一致性闸门**（§5.5）。生视频口径见 `docs/Wan2.2-T2V-A14B_生视频评测方案.md`（v1.10）。
 > 依据：`docs/生图生视频_资源竞争评测_评审方案.md`（v1.1）、`docs/生图生视频_资源竞争评测_操作SOP.md`、`docs/Qwen-Image与Wan2.2_生图生视频评测设计方案.md`、`docs/Wan2.2-T2V-A14B_资源竞争评测报告_20261215.md`（12-15 复盘）。
 > 事实来源：2026-12-16 远端只读核查（R0）；**2026-12-17 权重下载、2026-12-21 `mflux-save` 8bit 量化 + 1024²×30 步冒烟 + 清理策略 A/B（均为 R2，已执行）**；本地代码核对；远端 `~/mflux-bench-venv` 内 mflux 0.24.0 源码通读。
 > 数字纪律：标「预估 / 外推」者**不是实测值**；**标注「实测」者来自 2026-12-21 冒烟**（`~/t2i_smoke/`）。缺失字段保持 `null`，不补 0、不估算。
+> **v1.2 相对 v1.1 的变化（口径调整）**：正式口径由「30 步 / 10 题」改为「**20 步 / 6 题**（每评测集 2 条，分层抽样）」——
+> 性能测试不评画质，20 步 + 6 题把 13 档从 ≈15.7 h 压到 **≈7.2 h**；**与 30 步 / 10 题的旧数据不可混比**（旧数据见附 D，标为口径 A）。
 > v1.1 相对 v1.0 的变化：权重状态更新为已就绪；内存/时间预算由预估改为实测；**内存机制由「门槛+看门狗+污染重跑」改为「只记录、不拦截」**；计时实现与 harness 落地状态更新；新增 12-21 冒烟与 A/B 记录（附 D）。
 
 ---
@@ -18,12 +20,15 @@
    - 8bit 预量化（`mflux-save`，2026-12-21 14:20:24→14:20:37，**约 13 s**）：**25 文件 / 36.12 GB**（36,119,531,161 B），`mflux-check` **pass / format: mflux**，`sha256_results.tsv` 留档（25 行 + 抽 2 文件复核 OK）。
 3. **三个口径陷阱（执行前必读）**：① mflux 0.24.0 的 `qwen-image` 别名**默认指向 `Qwen/Qwen-Image-2512`**，不显式传 `model_path` 就会评错模型；② 文本编码器**不量化**（`skip_quantization=True`），`--quantize 8` 只量化 DiT；③ mflux 默认 `MemorySaver` 会在首图前**删掉文本编码器**，多 prompt 的 harness 直接注册会让第 2 条崩（我们的 harness 自管回调，不注册它）。
 4. **远端已有的生图权重不是目标模型**：`~/qwen-image-bench/models-mlx` 是 **Qwen-Image-2.1-Turbo MLX-Serve 8bit**（他人任务资产）→ **只读不动、严禁混用/混标**。
-5. **正式口径**：1024×1024、**30 步**、guidance **4.0**、scheduler `linear`、negative prompt `" "`、seed 内联、batch=1、**13 档 ×（1 预热图 + 10 计分图）**；DiT 8bit + TE bf16。
+5. **正式口径（v1.2）**：1024×1024、**20 步**、guidance **4.0**、scheduler `linear`、negative prompt `" "`、seed 内联、batch=1、**13 档 ×（1 预热图 + 6 计分图）**；DiT 8bit + TE bf16。
 6. **指标对应**：prefill → `text_encode_s` + `first_step_s`；decode → `denoise_step_s` p50/p95（**主口径 = step p50**）；吞吐 → 张/小时 + 百万像素/小时；无 token，tok/s、并发阶梯、准确率不适用。
 7. **计时实现已落地并真机验证**：`tools/bench_t2i.py` v2 的 3 个 hook + `TimingCallback` 在真实 mflux 上**全部生效、字段全非 `null`**（`timing_source=mflux_callbacks`）。
 8. **冷热口径**：mflux 进程内 → **每档新起进程 → 每档必然冷启动**（生视频那种 sweep 级预热条不成立）。方案：每档 `model_load_s` 单列 + **1 张预热图（不计分）** + 10 张计分图；`is_warm` 双判据 + `excess_s` 记录。
 9. **画面一致性闸门**：必须**关闭 EXIF/元数据嵌入**（`ImageUtil.embed_metadata_enabled = False`），同时记 `pixel_sha256`；二级判据 SSIM/PSNR。
-10. **时间预算（实测，1024²/30 步）**：step p50 **≈11.9 s**（v1.0 预估 5–10 s，**实测偏慢**）；每张 **6.30–6.64 min**（e2e 377.8–398.6 s）；一档（11 张）**71.0 min**；13 档 ≈ **15.4 h**（不含 stressor 减速 / 档间冷却 / 重跑）。50 步口径 ≈ 25 h。
+10. **时间预算**：step p50 **≈11.9 s**（30 步实测；20 步下预期一致，**待冒烟确认**）。
+    - 旧口径 A（30 步 / 10 题，**实测**）：每张 6.30–6.64 min，一档 71.0 min，13 档 ≈15.7 h。
+    - **新口径（20 步 / 6 题，外推）**：每张 ≈4.5 min，一档（1+6 张）**≈33 min**，13 档 ≈ **7.2 h**。
+    - 50 步（官方口径）≈ 25 h（不建议用于性能 sweep）。
 11. **内存（实测）**：`mlx_peak` **47.96–47.97 GiB**（v1.0 预估 40–45 GB，**实测偏高**）、进程 `peak_rss` 22.57 GiB。**A/B 已证明每张后的 `gc.collect() + mx.clear_cache()` 必须保留** —— 去掉 `clear_cache` 会让 e2e +60 s、swap 从 ~3 GB 涨到 **31 GB**（详见附 D）。
 12. **内存机制改为「只记录、不拦截」（2026-12-21 决定）**：不做门槛跳档、不做看门狗杀 bench、不保留 `contaminated_` 现场、不重跑；档前采样 / 档内观测 / 档后指标全部写进 `run.log` 与 `<unit>/mem_metrics.json`，报告阶段**标注但不跳过任何档位**。
 13. **机器前置**：`mlx_lm.server`（8081，非本任务启动）已按**精确 PID** 停掉（用户授权），释放 compressor 14.8→0.4 GiB、swap 6.1→2.5 GB、available 26.7→41.5 GiB；其余常驻服务（`qwen4-vl/proxy.py`:8092、ollama:11440、NVIDIA PAIR:8080/11434/1234/14318–14323 等）**一律不动**。
@@ -38,7 +43,7 @@
 | 结构 | MMDiT 扩散主干 **20B**（60 层 / 24 头 / head_dim 128 / joint_attention_dim 3584 / patch 2 / in_channels 64）+ **Qwen2.5-VL-7B 文本编码器**（bf16）+ Qwen-Image VAE（16 通道） |
 | 易混点 | **≠ Qwen-Image-2512**（mflux 0.24.0 `qwen-image` 别名的默认指向）；**≠ Qwen-Image-2.1 / 2.1-Turbo**（远端 `~/qwen-image-bench/models-mlx` 即 2.1-Turbo）；**≠ Qwen-Image-Edit** |
 | 机器 | `macmini-m5-jiuwen`（M5 Pro，18 核 CPU，20 核 GPU，64 GB 统一内存，macOS 27.2）；换机需重跑前置检查与带宽校准 |
-| 固定题 | 性能 **10 题**：`results/t2i_fixed10_v2.jsonl`（官方 v2：GenEval 4 + DPG-Bench 3 + CVTG-2K 3；seed 42–51 内联；ChineseWord 自建默认丢弃）；只读共享输入，**不覆盖** |
+| 固定题 | 性能 **6 题（v1.2 默认）**：`results/t2i_fixed6_v2.jsonl` —— 从官方 v2 的 10 条里**按类别分层**抽：GenEval 2（single_object 1 + two_object 1）+ DPG-Bench 2 + CVTG-2K 2；seed 沿用原值（42/44/46/47/49/50），prompt 逐字不改；只读共享输入，**不覆盖**。<br>10 题版 `results/t2i_fixed10_v2.jsonl` 保留（GenEval 4 + DPG 3 + CVTG 3），需要时 `MANIFEST=...` 覆盖；ChineseWord 自建默认丢弃 |
 | 质量 | **本期不评**；只做像素级一致性闸门（§5.5） |
 
 > 清单核对（2026-12-21）：10 条 prompt **全部唯一**、prompt_id 唯一、与预热图 prompt 无重叠；10/10 能在 `datasets/subsets/{geneval,dpg,cvtg}_subset.jsonl` 逐字命中；本地与远端清单 md5 一致（`d6675199…`）。**注意**：这是官方集的**抽样子集**，不是官方全量；seed 为本项目内联；本地子集与上游官方发布的逐字一致性本次未核对（`datasets/` 不入库）。
@@ -117,7 +122,7 @@
 | 权重 | `Qwen/Qwen-Image`（2025-08）bf16 → `mflux-save` 8bit | 同 | **显式 `model_path`，不用 `qwen-image` 别名** |
 | 量化 | DiT 8bit（group 64）；**TE bf16 不量化** | — | mflux `QwenWeightDefinition`（§2.2-2） |
 | 分辨率 | **1024×1024** | 1:1 = 1328×1328 | 1024² → 4096 latent token，1328² → 6889（×1.68） |
-| 步数 | **30** | **50** | 13 档同口径；实测 30 步已需 ≈15.4 h，50 步 ≈25 h |
+| 步数 | **20**（v1.2） | **50** | 13 档同口径；性能测试不评画质，20 步 + 6 题把 13 档压到 ≈7.2 h（30 步 / 10 题为旧口径 A，**不可混比**）；质量线二期用官方 50 步 |
 | guidance | **4.0**（true CFG） | **4.0** | mflux API 默认 4.0；**CLI 默认 3.5 → 必须显式传 4.0** |
 | 调度器 | `linear` | `FlowMatchEulerDiscreteScheduler`（dynamic shifting） | 已逐项核对官方 `base_shift 0.5 / max_shift 0.9 / base_image_seq_len 256 / max_image_seq_len 8192 / shift_terminal 0.02 / exponential` 与 mflux 一致 |
 | 每步前向 | **2 次**（cond + uncond） | 同 | `QwenImage.generate_image` 循环内两次 `self.transformer(...)` |
@@ -133,7 +138,7 @@
 
 ### 5.1 核心对应关系
 
-| 文本线 | 生图线对应指标 | 口径定义 | 实测（1024²/30 步，附 D） |
+| 文本线 | 生图线对应指标 | 口径定义 | 实测（**口径 A**：1024²/30 步，附 D） |
 |---|---|---|---|
 | **prefill** | **`text_encode_s`** + **`first_step_s`** | `text_encode_s` = 正 + 负两条 prompt 编码（**强制 `mx.eval` 后**才停表）；`first_step_s` = 循环起点 → 第 1 个 in-loop 时间戳 | text_encode 1.57–18.22 s（中位 2.09）；first_step 22.06–40.91 s（预热图 14.14） |
 | **decode** | **`denoise_step_s` p50 / p95（主口径 = step p50）** | 每步 = 2 次 20B 前向；p50 / p95 **排除首步** | **p50 11.51–12.01 s（中位 11.92）**；p95 11.71–12.17 s |
@@ -217,13 +222,13 @@
 
 **时间预算（实测，替换 v1.0 外推）**：
 
-| 项 | 实测 |
+| 项 | 数值 |
 |---|---|
-| step p50 | **≈11.9 s**（v1.0 预估 5–10 s） |
-| 每张 e2e（30 步） | **6.30–6.64 min**（中位 6.51 min） |
-| 一档（1 预热 + 10 计分） | **71.0 min** |
-| 13 档全量 | **≈15.4 h**（不含 stressor 减速 / 档间冷却 60 s × 12 / 异常重跑） |
-| 50 步口径 | ≈25 h（不建议） |
+| step p50 | **≈11.9 s**（30 步实测；20 步待冒烟确认） |
+| 每张 e2e | 旧口径 A（30 步）**6.30–6.64 min**（实测）；新口径（20 步）**≈4.5 min**（外推） |
+| 一档 | 旧口径 A（1+10 张）**71.0 min**（实测）；新口径（1+6 张）**≈33 min**（外推） |
+| 13 档全量 | 旧口径 A ≈15.7 h；**新口径 ≈7.2 h**（均不含 stressor 减速 / 档间冷却 60 s × 12 / 异常重跑） |
+| 50 步（官方） | ≈25 h（不建议用于性能 sweep） |
 
 - 高压档（尤其带宽 80%）可能再 +50–70% → 整体墙钟再 +10–25%（**外推，非实测**）。
 - 机器互斥：**不与生视频、文本线同时跑**。
@@ -233,7 +238,7 @@
 | 文件 | 状态 | 说明 |
 |---|---|---|
 | `tools/bench_t2i.py` | ✅ **v2 已完成** | 真 `QwenImage` 入口 + 显式 `model_path`；3 个计时 hook；预热图；`is_warm` / `first_step_ratio` / `excess_s`；`pixel_sha256`；关 EXIF + `overwrite=True`；MLX 内存字段；失败显式 `error`；`run_summary.json`；逐条 `started_at_epoch/ended_at_epoch`；`--image-cleanup {gc-cache,gc,none}`；口径守卫（缺 `--model-path` / 未知 `--quant` / `batch≠1` / 分辨率非 16 倍数 → fail fast）；**任一计分图失败 → rc=1** |
-| `tools/stress_sweep_t2i.sh` | ✅ **v2 已完成** | `SWEEP_MODE=smoke｜full｜units`；preflight（numpy+mlx、清单非空行=10、**权重目录存在**、校准曲线、产物可写、powermetrics 新鲜度、残留进程、磁盘/swap、bench `--dry-run`）；`env.json`；`WARMUP=1`；`COOLDOWN_S=60`；`sysmem_before/after`；**内存机制 = 只记录不拦截**（`<unit>/mem_metrics.json`）；`STOP_ON_FAIL`；**无末尾 baseline 复测**；`MONITOR_DURATION=14400` |
+| `tools/stress_sweep_t2i.sh` | ✅ **v2 已完成** | 默认 `MANIFEST=results/t2i_fixed6_v2.jsonl` / `EXPECT_N=6` / `STEPS=20`（v1.2 口径）；`SWEEP_MODE=smoke｜full｜units`；preflight（numpy+mlx、清单非空行=10、**权重目录存在**、校准曲线、产物可写、powermetrics 新鲜度、残留进程、磁盘/swap、bench `--dry-run`）；`env.json`；`WARMUP=1`；`COOLDOWN_S=60`；`sysmem_before/after`；**内存机制 = 只记录不拦截**（`<unit>/mem_metrics.json`）；`STOP_ON_FAIL`；**无末尾 baseline 复测**；`MONITOR_DURATION=14400` |
 | `tools/snapshot_t2i_env.py` | ✅ **新建完成** | mflux / mlx / mlx-metal / numpy / transformers / tokenizers 版本、权重目录文件清单（可选 sha256）、清单 sha256、校准曲线路径 + sha256、口径参数 |
 | `tools/write_t2i_t2v_report.py` | ⬜ **待做** | t2i 增列：张/小时、MP/小时、step p50 / p95 的档内中位数与 p95、`first_image_ratio`、**计分图 `first_step_ratio` 中位数**、`excess` 均值/最大值、像素一致性小节、**读 `mem_metrics.json` 做标注（不跳过单元）** |
 | `tools/write_t2v_increment_report.py` | ⬜ 待做 | 泛化到 t2i（相邻档增量 20→40 / 40→60 / 60→80） |
@@ -258,7 +263,7 @@
 | # | 决策 | 现状 / 建议 |
 |---|---|---|
 | **D1** | 权重版本 | ✅ **已定：原版 `Qwen/Qwen-Image`（2025-08）**；8bit 已生成，冒烟出图正常 |
-| **D2** | 正式步数：30 vs 官方 50 | **建议 30**（实测 30 步 ≈15.4 h，50 步 ≈25 h）；质量线二期用官方 50 |
+| **D2** | 正式步数 | ✅ **已定 20 步（v1.2）**：性能口径不评画质；step p50 与步数基本无关；13 档 ≈7.2 h。**与 30 步旧数据不可混比**；质量线二期用官方 50 |
 | **D3** | 分辨率 | **1024×1024** 为正式档；1328² 列探索档（单独批准） |
 | **D4** | 是否加 memory 探索档 | 建议加「baseline vs memory +6 GiB」一组（48 GiB 峰值下更值得看）；单独时段 |
 | **D5** | 预热 / 内存策略 | ✅ **每档 1 预热图 + TE 常驻 + 每张后 `gc + mx.clear_cache()`**（A/B 已证明 clear_cache 必须保留）；备选「编码后驱逐 TE / 单图单进程」仅在内存压力无法缓解时启用 |
@@ -315,7 +320,7 @@ error, retry_count；null 字段显式保留
 - **2026-12-21（R2，已执行）**：`mflux-check`（bf16 / 8bit）、`mflux-save --quantize 8`（日志 `~/mflux_save_qwen_image_8bit.log`）、`sha256_results.tsv`、**1024²×30 步冒烟**（`~/t2i_smoke/out/`、`bench.log`、`run_summary.json`）、**清理策略 A/B**（`~/t2i_smoke/ab_gc/`）、按精确 PID 停 `mlx_lm.server`。
 - **本地代码**：`tools/bench_t2i.py`（v2）、`tools/stress_sweep_t2i.sh`（v2）、`tools/snapshot_t2i_env.py`、`tests/test_bench_t2i_t2v.py`、`tests/test_stress_sweep_scripts.py`、`results/t2i_fixed10_v2.jsonl`。
 
-## 附 D：2026-12-21 冒烟与 A/B 实测记录
+## 附 D：2026-12-21 冒烟与 A/B 实测记录（**口径 A：30 步 / 10 题**，与 v1.2 的 20 步 / 6 题不可混比）
 
 ### D.1 单档冒烟（正式口径：1024² / 30 步 / guidance 4.0 / linear / negative `" "` / 8bit / batch=1；1 预热 + 10 计分）
 

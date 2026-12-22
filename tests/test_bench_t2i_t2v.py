@@ -488,7 +488,7 @@ class TestT2iHarness(unittest.TestCase):
         self.assertEqual(rec["quantization"], "8bit")
         self.assertEqual(rec["quantization_bits"], 8)
         self.assertEqual(rec["resolution"], "1024x1024")
-        self.assertEqual(rec["steps"], 30)
+        self.assertEqual(rec["steps"], 20)
         self.assertEqual(rec["guidance"], 4.0)
         self.assertEqual(rec["scheduler"], "linear")
         self.assertEqual(rec["negative_prompt"], " ")

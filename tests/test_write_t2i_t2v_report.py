@@ -13,13 +13,17 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from tools.write_t2i_t2v_report import (  # noqa: E402
     _stressor_means,
+    build_config_html,
     build_html,
     collect_unit,
+    main,
+    parse_run_log,
 )
 
 
@@ -180,7 +184,7 @@ class ExtraChartsTest(unittest.TestCase):
                 self.assertIn(key, html)
             # 端到端 1 张 + 其它 4 张
             self.assertEqual(html.count('<svg class="chart-svg"'), 5)
-            self.assertIn("三、其它关键指标 vs 档位", html)
+            self.assertIn("四、其它关键指标 vs 档位", html)
             self.assertIn("视频秒/小时", html)
 
     def test_video_sec_per_hour_value(self):
@@ -208,6 +212,605 @@ class ExtraChartsTest(unittest.TestCase):
             # 分段字段全缺 → 其它图也不出，只剩端到端图
             self.assertEqual(html.count('<svg class="chart-svg"'), 1)
 
+
+class ExcludeUnitsTest(unittest.TestCase):
+    """--exclude：把指定档位单元整体排除出 HTML 与 metrics（原始 sweep 数据不动）。"""
+
+    E2E = (("baseline_0", 2380.0), ("cpu_20", 2511.0), ("cpu_40", 2591.0),
+           ("cpu_60", 2621.0), ("cpu_80", 2706.0), ("gpu_20", 2649.0),
+           ("gpu_40", 2913.0), ("gpu_60", 3341.0), ("gpu_80", 3499.0),
+           ("bandwidth_20", 2549.0), ("bandwidth_40", 2860.0),
+           ("bandwidth_60", 3495.0), ("bandwidth_80", 4749.0))
+
+    def _root(self, td: str, names=None) -> Path:
+        root = Path(td) / "stress_sweep_t2v_20261216_220018"
+        for name, e2e in self.E2E:
+            if names is not None and name not in names:
+                continue
+            _write_jsonl(root / name / "workload.jsonl", [{
+                "task": "t2v", "end_to_end_s": e2e, "load_s": 1.5, "error": None,
+                "is_warm": True, "timing_source": "ws_events",
+                "num_frames": 33, "fps": 16,
+            }])
+        return root
+
+    def _run(self, root: Path, out_dir: Path, *extra: str) -> int:
+        argv = ["write_t2i_t2v_report.py", "--root", str(root),
+                "--out-html", str(out_dir / "report.html"),
+                "--out-metrics", str(out_dir / "report_metrics.json"), *extra]
+        with mock.patch.object(sys, "argv", argv):
+            return main()
+
+    def test_excluded_unit_absent_from_html_and_metrics(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = self._root(td)
+            out = Path(td) / "out"
+            out.mkdir()
+            self.assertEqual(self._run(root, out, "--exclude", "bandwidth_80"), 0)
+            html = (out / "report.html").read_text(encoding="utf-8")
+            metrics = json.loads((out / "report_metrics.json").read_text(encoding="utf-8"))
+            self.assertNotIn("bandwidth_80", html)
+            self.assertNotIn("带宽 · 80%", html)          # 折线不画该点
+            self.assertIn("带宽 · 60%", html)
+            self.assertIn("CPU · 80%", html)              # 其余资源 80% 档仍在
+            self.assertEqual(len(metrics["units"]), 12)
+            self.assertNotIn("bandwidth_80", [u["name"] for u in metrics["units"]])
+            self.assertEqual(metrics["excluded"], ["bandwidth_80"])
+            self.assertTrue((root / "bandwidth_80" / "workload.jsonl").exists())  # 原始数据未动
+
+    def test_exclude_comma_separated_and_repeated(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = self._root(td)
+            out = Path(td) / "out"
+            out.mkdir()
+            rc = self._run(root, out, "--exclude", "bandwidth_80,cpu_20",
+                           "--exclude", " gpu_20 ")
+            self.assertEqual(rc, 0)
+            metrics = json.loads((out / "report_metrics.json").read_text(encoding="utf-8"))
+            self.assertEqual(metrics["excluded"], ["bandwidth_80", "cpu_20", "gpu_20"])
+            self.assertEqual(len(metrics["units"]), 10)
+
+    def test_no_exclude_keeps_metrics_shape(self):
+        """不带 --exclude 时行为不变：metrics 不出现 excluded 键。"""
+        with tempfile.TemporaryDirectory() as td:
+            root = self._root(td)
+            out = Path(td) / "out"
+            out.mkdir()
+            self.assertEqual(self._run(root, out), 0)
+            metrics = json.loads((out / "report_metrics.json").read_text(encoding="utf-8"))
+            self.assertNotIn("excluded", metrics)
+            self.assertEqual(len(metrics["units"]), 13)
+
+    def test_unknown_exclude_unit_aborts(self):
+        """拼错单元名必须报错，不能静默生成「其实没排除」的完整报告。"""
+        with tempfile.TemporaryDirectory() as td:
+            root = self._root(td)
+            out = Path(td) / "out"
+            out.mkdir()
+            self.assertEqual(self._run(root, out, "--exclude", "bandwidth_90"), 1)
+            self.assertFalse((out / "report.html").exists())
+
+    def test_missing_middle_tier_does_not_shift_points(self):
+        """缺中间档时折线点不能与相邻档串位（带宽缺 40% → 60% 仍标在 60%）。"""
+        with tempfile.TemporaryDirectory() as td:
+            root = self._root(td, names=[n for n, _ in self.E2E if n != "bandwidth_40"])
+            units = [collect_unit(root / n, {}) for n, _ in self.E2E if n != "bandwidth_40"]
+            out = Path(td) / "report.html"
+            build_html(units, "t2v", "t2v_20261216_220018", out)
+            html = out.read_text(encoding="utf-8")
+            self.assertIn("带宽 · 20%", html)
+            self.assertIn("带宽 · 60%", html)
+            self.assertNotIn("带宽 · 40%", html)
+            self.assertIn("GPU · 40%", html)
+
+
+
+class RunLogWindowTest(unittest.TestCase):
+    """run.log 新格式（start 行尾带 attempt=N）+ 跨零点「正式评测窗口」。"""
+
+    LOG = "\n".join([
+        "[sweep] out=/x start=22:00:18 mode=题数驱动 sweep_mode=full",
+        "[prewarm] start 22:00:19 frames=33 steps=20（不计入任何档位）",
+        "[prewarm] end 22:39:31 rc=0 workload=1",
+        "[unit] baseline 0 manifest=t2v_fixed1 start 22:40:31 attempt=1",
+        "[unit] baseline 0 manifest=t2v_fixed1 end 23:20:19 workload=1 bench_rc=0 status=ok mem_verdict=ok swapin_pages=880 excess_s=27.9 attempt=1",
+        "[unit] cpu 20 manifest=t2v_fixed1 start 23:21:19 attempt=1",
+        "[unit] cpu 20 manifest=t2v_fixed1 end 00:03:19 workload=1 bench_rc=0 status=ok mem_verdict=ok swapin_pages=3946 excess_s=2.7 attempt=1",
+        "[unit] bandwidth 80 manifest=t2v_fixed1 start 08:22:48 attempt=1",
+        "[unit] bandwidth 80 manifest=t2v_fixed1 end 09:42:06 workload=1 bench_rc=0 status=ok mem_verdict=mem_swapin swapin_pages=1942494 excess_s=499.3 attempt=1",
+        "[done] /x 09:43:06 units_ok=12 units_fail=1",
+    ]) + "\n"
+
+    UNITS = (("baseline_0", 2380.0), ("cpu_20", 2511.0), ("bandwidth_80", 4749.0))
+
+    def _root(self, td: str) -> Path:
+        root = Path(td) / "stress_sweep_t2v_20261216_220018"
+        for name, e2e in self.UNITS:
+            _write_jsonl(root / name / "workload.jsonl", [{
+                "task": "t2v", "end_to_end_s": e2e, "load_s": 1.5, "error": None,
+                "is_warm": True, "timing_source": "ws_events",
+                "num_frames": 33, "fps": 16,
+            }])
+        (root / "run.log").write_text(self.LOG, encoding="utf-8")
+        return root
+
+    def _run(self, root: Path, out_dir: Path, *extra: str) -> int:
+        argv = ["write_t2i_t2v_report.py", "--root", str(root),
+                "--out-html", str(out_dir / "report.html"), *extra]
+        with mock.patch.object(sys, "argv", argv):
+            return main()
+
+    def test_start_time_not_swallowed_by_attempt(self):
+        with tempfile.TemporaryDirectory() as td:
+            meta = parse_run_log(self._root(td))
+            self.assertEqual(meta["baseline_0"]["start"], "22:40:31")
+            self.assertEqual(meta["baseline_0"]["end"], "23:20:19")
+            self.assertEqual(meta["cpu_20"]["start"], "23:21:19")
+            self.assertEqual(meta["bandwidth_80"]["end"], "09:42:06")
+
+    def test_window_follows_log_order_across_midnight(self):
+        """跨零点：不能按字典序取成 00:03:19–23:20:19。"""
+        with tempfile.TemporaryDirectory() as td:
+            root = self._root(td)
+            out = Path(td) / "out"
+            out.mkdir()
+            self.assertEqual(self._run(root, out), 0)
+            html = (out / "report.html").read_text(encoding="utf-8")
+            self.assertIn('card-num">22:40:31–09:42:06（跨日）</div>', html)
+
+    def test_window_ignores_excluded_unit(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = self._root(td)
+            out = Path(td) / "out"
+            out.mkdir()
+            self.assertEqual(self._run(root, out, "--exclude", "bandwidth_80"), 0)
+            html = (out / "report.html").read_text(encoding="utf-8")
+            self.assertIn('card-num">22:40:31–00:03:19（跨日）</div>', html)
+
+
+
+class MechanismNotesTest(unittest.TestCase):
+    """报告新增的机制 / 口径说明与 GPU 三列、带宽「名义 vs 实际」列。"""
+
+    SPEC = (("baseline_0", 2380.0, 11.0, 118.0),
+            ("cpu_20", 2511.0, 11.1, 124.5),
+            ("gpu_20", 2650.0, 11.4, 131.3),
+            ("bandwidth_20", 2550.0, 12.8, 126.2))
+
+    LOG = "\n".join([
+        "[unit] baseline 0 manifest=t2v_fixed1 start 22:40:31 attempt=1",
+        "[unit] baseline 0 manifest=t2v_fixed1 end 23:20:19 workload=1 bench_rc=0 status=ok attempt=1",
+        "[unit] cpu 20 manifest=t2v_fixed1 start 23:21:19 attempt=1",
+        "[unit] cpu 20 manifest=t2v_fixed1 end 00:03:19 workload=1 bench_rc=0 status=ok attempt=1",
+        "[unit] gpu 20 manifest=t2v_fixed1 start 02:19:43 attempt=1",
+        "[unit] gpu 20 manifest=t2v_fixed1 end 03:04:01 workload=1 bench_rc=0 status=ok attempt=1",
+        "[unit] bandwidth 20 manifest=t2v_fixed1 start 05:50:58 attempt=1",
+        "[unit] bandwidth 20 manifest=t2v_fixed1 end 06:33:36 workload=1 bench_rc=0 status=ok attempt=1",
+    ]) + "\n"
+
+    def _root(self, td: str) -> Path:
+        root = Path(td) / "stress_sweep_t2v_20261216_220018"
+        for name, e2e, text_enc, step in self.SPEC:
+            d = root / name
+            _write_jsonl(d / "workload.jsonl", [{
+                "task": "t2v", "end_to_end_s": e2e, "load_s": 1.5, "error": None,
+                "is_warm": True, "timing_source": "ws_events",
+                "text_encode_s": text_enc, "first_step_s": step + 3.0,
+                "denoise_step_s": step, "denoise_total_s": step * 20,
+                "num_frames": 33, "fps": 16,
+            }])
+            # 两条 monitor 样本：一条 GPU 空闲（文本编码窗口），一条 denoise 期满载
+            idle = {"cpu": {"used_percent": 20.0},
+                    "memory": {"used_gib_approx": 60.0, "total_gib": 64.0,
+                               "available_gib_approx": 10.0, "compressor_stored_gib": 2.0},
+                    "gpu": {"gpu_usage_percent": 2.8, "gpu_freq_mhz": 338.0,
+                            "gpu_power_mw": 30.0, "gpu_max_freq_mhz": 1620.0,
+                            "gpu_effective_utilization_percent": 0.6,
+                            "cpu_clusters": {"P0-Cluster": {"residency_percent": 30.0},
+                                             "P1-Cluster": {"residency_percent": 2.0}}},
+                    "swap": {"used_mib": 1500.0}}
+            busy = {"cpu": {"used_percent": 25.0},
+                    "memory": {"used_gib_approx": 61.0, "total_gib": 64.0,
+                               "available_gib_approx": 9.0, "compressor_stored_gib": 3.0},
+                    "gpu": {"gpu_usage_percent": 99.9, "gpu_freq_mhz": 1441.0,
+                            "gpu_power_mw": 20646.0, "gpu_max_freq_mhz": 1620.0,
+                            "gpu_effective_utilization_percent": 88.5,
+                            "cpu_clusters": {"P0-Cluster": {"residency_percent": 0.0},
+                                             "P1-Cluster": {"residency_percent": 99.9}}},
+                    "swap": {"used_mib": 1500.0}}
+            _write_jsonl(d / "monitor" / "metrics.jsonl", [idle, busy])
+        _write_jsonl(root / "cpu_20" / "stressor_status.jsonl",
+                     [{"achieved": {"cpu_percent": v}, "converged": bool(i % 2),
+                       "kind": "cpu", "target": 20.0} for i, v in enumerate(
+                         [15.0, 19.0, 21.0, 24.0] * 6)])
+        _write_jsonl(root / "gpu_20" / "stressor_status.jsonl",
+                     [{"achieved": {"gpu_duty": 0.2, "gpu_mode": "mixed",
+                                   "mem_mat_size": 2048, "mem_iters": 1,
+                                   "comp_mat_size": 256, "comp_iters": 32},
+                       "converged": True, "kind": "gpu", "target": 20.0} for _ in range(4)])
+        _write_jsonl(root / "bandwidth_20" / "stressor_status.jsonl",
+                     [{"achieved": {"mixed_cpu_effective_gbps": 8.0,
+                                   "mixed_gpu_effective_gbps": 17.4,
+                                   "mixed_total_effective_gbps": 25.4, "cpu_workers": 1},
+                       "extra": {"measurement": "mixed_open_loop", "mode": "mixed"},
+                       "converged": True, "kind": "bandwidth", "target": 20.0}
+                      for _ in range(30)])
+        (root / "run.log").write_text(self.LOG, encoding="utf-8")
+        return root
+
+    def _units(self, root: Path):
+        meta = parse_run_log(root)
+        return [collect_unit(root / n, meta) for n, _, _, _ in self.SPEC]
+
+    def test_monitor_and_stressor_new_fields(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = self._root(td)
+            u = {x["name"]: x for x in self._units(root)}
+            mon = u["baseline_0"]["monitor"]
+            self.assertAlmostEqual(mon["gpu_freq_mhz"], (338.0 + 1441.0) / 2)
+            self.assertAlmostEqual(mon["gpu_power_mw"], (30.0 + 20646.0) / 2)
+            self.assertAlmostEqual(mon["gpu_effective_utilization_pct"], (0.6 + 88.5) / 2)
+            self.assertAlmostEqual(mon["gpu_max_freq_mhz"], 1620.0)
+            self.assertAlmostEqual(mon["gpu_usage_pct_min"], 2.8)
+            self.assertAlmostEqual(mon["gpu_idle_power_mw"], 30.0)
+            self.assertAlmostEqual(mon["gpu_idle_cpu_clusters"]["P0-Cluster"], 30.0)
+            st_cpu = u["cpu_20"]["stressor"]
+            self.assertEqual(st_cpu["n_rows"], 24)
+            self.assertAlmostEqual(st_cpu["converged_ratio"], 0.5)
+            self.assertAlmostEqual(st_cpu["cpu_p5"], 15.0)
+            self.assertAlmostEqual(st_cpu["cpu_p95"], 24.0)
+            st_bw = u["bandwidth_20"]["stressor"]
+            self.assertAlmostEqual(st_bw["bw_p5"], 25.4)
+            self.assertEqual(st_bw["meta"]["extra_measurement"], "mixed_open_loop")
+            self.assertEqual(u["gpu_20"]["stressor"]["meta"]["gpu_mode"], "mixed")
+            self.assertEqual(u["gpu_20"]["stressor"]["meta"]["mem_mat_size"], 2048)
+
+    def test_html_new_columns_and_notes(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = self._root(td)
+            out = Path(td) / "report.html"
+            build_html(self._units(root), "t2v", "t2v_20261216_220018", out,
+                       window="22:40:31–06:33:36（跨日）", theoretical_bw_gb_s=307.0)
+            html = out.read_text(encoding="utf-8")
+            # 新增三列
+            for th in ("GPU 频率均值 (MHz)", "GPU 功耗均值 (W)", "GPU 有效利用率"):
+                self.assertIn(th, html)
+            # 带宽「名义 vs 实际」
+            self.assertIn("名义 61 GB/s，达成 41%", html)
+            self.assertIn("p5–p95 25–25", html)
+            # GPU stressor 内核口径
+            self.assertIn("mixed", html)
+            self.assertIn("访存 2048 + 算力 256", html)
+            # 机制 / 口径说明
+            for title in ("文本编码在 CPU 上执行：", "e2e ≈ denoise，且 denoise 访存受限：",
+                          "GPU 列口径：", "stressor 口径：", "样本量与指标独立性："):
+                self.assertIn(title, html)
+            # 用户要求删除的两条结论
+            self.assertNotIn("执行顺序与漂移：", html)
+            self.assertNotIn("baseline 内存起点最干净：", html)
+            self.assertIn("UMT5 文本编码实际在 CPU 上执行", html)
+            self.assertIn("mixed_open_loop", html)
+            self.assertIn("converged 比例仅", html)
+            # 结论节新增：跨阶段影响 + 文本编码段落复用 + 三指标敏感度
+            self.assertIn("跨阶段影响（Apple Silicon 统一内存）：", html)
+            self.assertIn("带宽竞争不仅影响 GPU 去噪阶段，也可能影响 CPU 执行的文本编码阶段。", html)
+            self.assertIn("对于 Apple Silicon 统一内存架构，CPU 和 GPU 的内存访问竞争具有跨计算阶段的影响。", html)
+            self.assertIn("三指标敏感度（各资源最高竞争档）：", html)
+            # 敏感度说明放在「四、其它关键指标 vs 档位」末尾，不在结论节
+            self.assertLess(html.index("四、其它关键指标 vs 档位"),
+                            html.index("三指标敏感度（各资源最高竞争档）："))
+            self.assertLess(html.index("三指标敏感度（各资源最高竞争档）："),
+                            html.index("五、分段计时与热启动校验"))
+            # 「文本编码在 CPU 上执行」只保留结论一份
+            self.assertEqual(html.count("文本编码在 CPU 上执行："), 1)
+            self.assertLess(html.index("七、结论与注意事项"),
+                            html.index("文本编码在 CPU 上执行："))
+            self.assertLess(html.index("七、结论与注意事项"),
+                            html.index("跨阶段影响（Apple Silicon 统一内存）："))
+
+    def test_sensitivity_ranking_and_reason(self):
+        """三指标敏感度：按数据排出各资源最敏感指标，并给出对应原因。"""
+        with tempfile.TemporaryDirectory() as td:
+            root = self._root(td)
+            out = Path(td) / "report.html"
+            build_html(self._units(root), "t2v", "t2v_20261216_220018", out)
+            html = out.read_text(encoding="utf-8")
+            self.assertIn("指标（相对 baseline）", html)
+            self.assertIn("text_encode_s</code>（文本编码）", html)
+            self.assertIn("first_step_s</code>（首步）", html)
+            self.assertIn("denoise_step_s</code>（去噪单步）", html)
+            # 合成数据里带宽档 text_encode_s 增幅最大 → 走「跨阶段影响」原因
+            self.assertIn("带宽 20%：", html)
+            self.assertIn("最敏感的是 <code>text_encode_s</code>", html)
+            self.assertIn("与 GPU 侧去噪争用同一内存通道", html)
+            # CPU / GPU 档在该合成数据里 denoise_step_s 增幅最大 → GPU 侧原因
+            self.assertIn("首步与去噪在 GPU 上执行", html)
+            self.assertIn("三个指标随档位升高均单调上升。", html)
+
+    def test_no_theoretical_bandwidth_keeps_cell_simple(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = self._root(td)
+            out = Path(td) / "report.html"
+            build_html(self._units(root), "t2v", "t2v_20261216_220018", out)
+            html = out.read_text(encoding="utf-8")
+            self.assertNotIn("名义 61 GB/s", html)
+
+
+
+class ConfigSectionTest(unittest.TestCase):
+    """报告开头的「评测配置」双栏表（模型 / 引擎 / 权重 / 参数 / 机器 / 窗口 / 口径）。"""
+
+    ENV = {
+        "captured_at": "2026-12-16T22:00:18+0800",
+        "host": "Jiuwen-MacMini",
+        "cpu_brand": "Apple M5 Pro", "cpu_count": "18",
+        "mem_bytes": "68719476736", "gpu_cores": "20",
+        "macos": "ProductName:\t\tmacOS\nProductVersion:\t27.2\nBuildVersion:\t26B123",
+        "python": "3.14.8",
+        "comfyui": {"comfyui_version": "0.47.0", "devices": [{"name": "mps"}]},
+        "workflow": {"path": "/x/tools/workflows/wan22_t2v_a14b_gguf_api.json",
+                     "sha256": "8196d9d65646be6befb4b0613f5e7a91c294e2914dc2640876ce4a094c15cd15"},
+        "manifest": {"path": "/x/results/t2v_fixed1_v2.jsonl"},
+        "powermetrics_file": {"path": "/x/powermetrics_wan22_t2v.txt"},
+        "weights": [
+            {"path": "/m/text_encoders/umt5_xxl_fp8_e4m3fn_scaled.safetensors", "size_bytes": 6735906897},
+            {"path": "/m/HighNoise/Wan2.2-T2V-A14B-HighNoise-Q4_K_M.gguf", "size_bytes": 9650090496},
+            {"path": "/m/LowNoise/Wan2.2-T2V-A14B-LowNoise-Q4_K_M.gguf", "size_bytes": 9650090496},
+            {"path": "/m/vae/wan_2.1_vae.safetensors", "size_bytes": 253815318},
+        ],
+        "params": {"prewarm": 1},
+    }
+
+    LOG = "\n".join([
+        "[sweep] out=/x start=22:00:18 mode=题数驱动 sweep_mode=full model=Wan2.2-T2V-A14B runtime=comfyui-gguf",
+        "[sweep] manifest=/x/results/t2v_fixed1_v2.jsonl",
+        "[sweep] powermetrics=/x/powermetrics_wan22_t2v.txt",
+        "[unit] baseline 0 manifest=t2v_fixed1 start 22:40:31 attempt=1",
+        "[unit] baseline 0 manifest=t2v_fixed1 end 23:20:19 workload=1 bench_rc=0 status=ok attempt=1",
+        "[unit] cpu 20 manifest=t2v_fixed1 start 23:21:19 attempt=1",
+        "[unit] cpu 20 manifest=t2v_fixed1 end 00:03:19 workload=1 bench_rc=0 status=ok attempt=1",
+        "[unit] gpu 20 manifest=t2v_fixed1 start 02:19:43 attempt=1",
+        "[unit] gpu 20 manifest=t2v_fixed1 end 03:04:01 workload=1 bench_rc=0 status=ok attempt=1",
+        "[unit] bandwidth 20 manifest=t2v_fixed1 start 05:50:58 attempt=1",
+        "[unit] bandwidth 20 manifest=t2v_fixed1 end 06:33:36 workload=1 bench_rc=0 status=ok attempt=1",
+        "[unit] bandwidth 80 manifest=t2v_fixed1 start 08:22:48 attempt=1",
+        "[unit] bandwidth 80 manifest=t2v_fixed1 end 09:42:06 workload=1 bench_rc=0 status=ok attempt=1",
+    ]) + "\n"
+
+    def _root(self, td: str) -> Path:
+        root = Path(td) / "stress_sweep_t2v_20261216_220018"
+        for name in ("baseline_0", "cpu_20", "gpu_20", "bandwidth_20", "bandwidth_80"):
+            _write_jsonl(root / name / "workload.jsonl", [{
+                "task": "t2v", "end_to_end_s": 2400.0, "load_s": 1.5, "error": None,
+                "is_warm": True, "timing_source": "ws_events",
+                "prompt_id": "vbench_04", "seed": 42, "steps": 20, "split_step": 18,
+                "num_frames": 33, "fps": 16, "width": 832, "height": 480,
+                "resolution": "480p", "cfg_high": 4.0, "cfg_low": 3.0,
+                "sampler": "uni_pc", "scheduler": "simple", "shift": 12.0,
+                "batch_size": 1, "quantization": "Q4_K_M",
+                "benchmark": "VBench", "category": "human_action",
+            }])
+            _write_jsonl(root / name / "monitor" / "metrics.jsonl", [
+                {"timestamp": 0.0, "cpu": {"used_percent": 10.0},
+                 "memory": {"used_gib_approx": 60.0, "total_gib": 64.0,
+                            "available_gib_approx": 10.0, "compressor_stored_gib": 2.0},
+                 "gpu": {"gpu_usage_percent": 99.0}, "swap": {"used_mib": 1500.0}},
+                {"timestamp": 2.2, "cpu": {"used_percent": 10.0},
+                 "memory": {"used_gib_approx": 60.0, "total_gib": 64.0,
+                            "available_gib_approx": 10.0, "compressor_stored_gib": 2.0},
+                 "gpu": {"gpu_usage_percent": 99.0}, "swap": {"used_mib": 1500.0}},
+            ])
+        _write_jsonl(root / "gpu_20" / "stressor_status.jsonl", [
+            {"achieved": {"gpu_duty": 0.2, "gpu_mode": "mixed", "mem_mat_size": 2048,
+                          "comp_mat_size": 256}, "converged": True, "kind": "gpu", "target": 20.0}])
+        (root / "bandwidth_80" / "mem_contaminated.json").write_text(
+            json.dumps({"verdict": "mem_swapin", "swapin_pages": "1942494",
+                        "excess_s": "499.3", "attempt": 1}), encoding="utf-8")
+        (root / "run.log").write_text(self.LOG, encoding="utf-8")
+        (root / "env.json").write_text(json.dumps(self.ENV, ensure_ascii=False), encoding="utf-8")
+        return root
+
+    def _units(self, root: Path, names):
+        meta = parse_run_log(root)
+        return [collect_unit(root / n, meta) for n in names]
+
+    def test_config_rows(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = self._root(td)
+            names = ("baseline_0", "cpu_20", "gpu_20", "bandwidth_20")  # bandwidth_80 被排除
+            html = build_config_html(root, self._units(root, names),
+                                     "t2v_20261216_220018", "t2v",
+                                     "22:40:31–06:33:36（跨日）")
+            self.assertIn("一、评测配置（模型 / 引擎 / 机器 / 权重 / 口径）", html)
+            self.assertIn('<div class="grid2">', html)
+            for key in ("目标模型 / 引擎", "权重格式", "生成参数", "档位口径", "机器",
+                        "正式评测窗口", "单元顺序", "每档题目数", "GPU 数据来源", "机器监控"):
+                self.assertIn(key, html)
+            self.assertIn("Wan2.2-T2V-A14B", html)
+            self.assertIn("ComfyUI 0.47.0", html)
+            self.assertIn("runtime=comfyui-gguf", html)
+            self.assertIn("GGUF Q4_K_M（高噪 + 低噪双专家，9.65 GB × 2）", html)
+            self.assertIn("合计 ≈ 26.29 GB", html)
+            self.assertIn("33 帧 / 16 fps / 832×480（480p）", html)
+            self.assertIn("steps=20（split_step=18 → 高噪 18 + 低噪 2）", html)
+            self.assertIn("Jiuwen-MacMini（Apple M5 Pro / 18 CPU / 20 核 GPU / 64 GB）", html)
+            self.assertIn("macOS 27.2（26B123）", html)
+            self.assertIn("22:40:31 – 06:33:36（跨日，UTC+08:00）", html)
+            self.assertIn("baseline 0 → cpu 20 → gpu 20 → bandwidth 20", html)
+            self.assertIn("bandwidth_80 未纳入本报告", html)
+            self.assertIn("固定 1 题 × 4 档位 = 4 次生成", html)
+            self.assertIn("manifest=t2v_fixed1_v2.jsonl", html)
+            self.assertIn("约 2.2 s 采样", html)
+            # 未纳入档位说明：内存换页 → 数据失真不纳入；再次评测仍可能换页 → 最高档位下调
+            self.assertIn("未纳入档位说明：", html)
+            self.assertIn("bandwidth_80 未纳入本报告：资源竞争过大导致内存换页", html)
+            self.assertIn("该档评测数据失真，故不纳入", html)
+            self.assertIn("再次评测仍可能触发内存换页，故带宽最高档位取到 bandwidth_20", html)
+
+    def test_config_section_inserted_by_build_html(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = self._root(td)
+            units = self._units(root, ("baseline_0", "cpu_20"))
+            out = Path(td) / "report.html"
+            build_html(units, "t2v", "t2v_20261216_220018", out, root=root,
+                       powermetrics={"n_samples": 20762, "first": "22:00:00", "last": "09:43:59"})
+            html = out.read_text(encoding="utf-8")
+            self.assertIn("一、评测配置", html)
+            self.assertIn("二、评测概览", html)
+            self.assertIn("七、结论与注意事项", html)
+            self.assertIn("20,762 个采样", html)
+            self.assertLess(html.index("一、评测配置"), html.index("二、评测概览"))
+
+    def test_config_absent_without_root(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = self._root(td)
+            out = Path(td) / "report.html"
+            build_html(self._units(root, ("baseline_0",)), "t2v", "t2v_20261216_220018", out)
+            html = out.read_text(encoding="utf-8")
+            self.assertNotIn("评测配置", html)
+
+
+
+
+def _t2i_row(pid, e2e, p50, p95, ratio, excess, *, w=1024, h=1024, pixel=None,
+             text_enc=2.0, vae=6.5, **extra):
+    row = {
+        "task": "t2i", "prompt_id": pid, "error": None,
+        "end_to_end_s": e2e, "generate_s": e2e - 0.05, "save_s": 0.05,
+        "steps": 30, "width": w, "height": h, "resolution": f"{w}x{h}",
+        "denoise_step_s": p50, "denoise_step_s_list": [p50] * 29,
+        "denoise_step_p50_s": p50, "denoise_step_p95_s": p95,
+        "denoise_total_s": p50 * 30 + excess, "excess_s": excess,
+        "first_step_s": p50 * ratio, "first_step_ratio": ratio,
+        "is_warm": ratio <= 1.5,
+        "text_encode_s": text_enc, "vae_decode_s": vae,
+        "model_load_s": 0.9, "timing_source": "mflux_callbacks",
+        "pixel_sha256": pixel or f"px-{pid}", "output_sha256": f"out-{pid}",
+        "image_cleanup": "gc-cache",
+    }
+    row.update(extra)
+    return row
+
+
+class T2iReportTest(unittest.TestCase):
+    """生图专属指标 / run_summary / mem_metrics / 像素一致性 / 复测单元。"""
+
+    def _unit(self, root: Path, name: str, rows, *, run_summary=None, mem_metrics=None):
+        d = root / name
+        _write_jsonl(d / "workload.jsonl", rows)
+        if run_summary is not None:
+            p = d / "bench" / "run_summary.json"
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text(json.dumps(run_summary, ensure_ascii=False), encoding="utf-8")
+        if mem_metrics is not None:
+            (d / "mem_metrics.json").write_text(json.dumps(mem_metrics, ensure_ascii=False),
+                                               encoding="utf-8")
+        return collect_unit(d, {})
+
+    def test_t2i_unit_metrics(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            u = self._unit(root, "cpu_20", [
+                _t2i_row("a", 100.0, 10.0, 12.0, 1.0, 1.0),
+                _t2i_row("b", 200.0, 11.0, 13.0, 2.0, 2.0),
+                _t2i_row("c", 300.0, 12.0, 14.0, 3.0, 3.0),
+            ])
+            m = u["t2i"]
+            self.assertAlmostEqual(m["images_per_hour"], 3 / 600.0 * 3600.0, places=6)
+            self.assertAlmostEqual(m["megapixels_per_hour"], 18.0 * (1024 * 1024 / 1e6), places=6)
+            self.assertAlmostEqual(m["step_p50_median_s"], 11.0, places=6)
+            self.assertAlmostEqual(m["step_p95_median_s"], 13.0, places=6)
+            self.assertAlmostEqual(m["step_p95_pooled_s"], 12.0, places=6)
+            self.assertAlmostEqual(m["first_step_ratio_median"], 2.0, places=6)
+            self.assertAlmostEqual(m["excess_mean_s"], 2.0, places=6)
+            self.assertAlmostEqual(m["excess_max_s"], 3.0, places=6)
+            self.assertEqual(m["image_cleanup"], "gc-cache")
+            self.assertEqual(set(m["pixel_sha256"]), {"a", "b", "c"})
+
+    def test_run_summary_and_mem_metrics_are_read_without_marking_contaminated(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            u = self._unit(
+                root, "baseline_0", [_t2i_row("a", 100.0, 10.0, 12.0, 1.2, 0.5)],
+                run_summary={"first_image_ratio": 0.92, "tier_is_warm": True,
+                             "model_load_s": 0.9, "warmup_end_to_end_s": 358.9,
+                             "scored_e2e_median_s": 390.4, "image_cleanup": "gc-cache"},
+                mem_metrics={"mode": "record_only", "flags": ["gate_unmet"],
+                             "gate": {"avail_gib": "18.8", "wired_gib": "14.7",
+                                      "min_avail_gib": 24, "max_wired_gib": 16, "met": False},
+                             "swapin_pages": "0", "excess_mean_s": "22.9",
+                             "excess_max_s": "28.5", "watchdog_low_mem_observed": False})
+            self.assertAlmostEqual(u["run_summary"]["first_image_ratio"], 0.92)
+            self.assertIs(u["run_summary"]["tier_is_warm"], True)
+            self.assertEqual(u["mem_metrics"]["flags"], ["gate_unmet"])
+            # 只记录不拦截：不得打「内存污染」标记，也不得进错误摘要
+            self.assertIsNone(u["mem_verdict"])
+            self.assertEqual(u["errors"], [])
+
+    def test_recheck_unit_is_flagged(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            u = self._unit(root, "baseline_0_recheck", [_t2i_row("a", 100.0, 10.0, 12.0, 1.2, 0.5)])
+            self.assertIs(u["is_recheck"], True)
+            self.assertEqual(u["resource"], "baseline")
+            self.assertEqual(u["tier"], 0.0)
+
+    def test_recheck_kept_out_of_main_series_but_in_metrics(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td) / "stress_sweep_t2i_20261221_000000"
+            root.mkdir(parents=True)
+            self._unit(root, "baseline_0", [_t2i_row("a", 100.0, 10.0, 12.0, 1.2, 0.5)])
+            self._unit(root, "baseline_0_recheck", [_t2i_row("a", 101.0, 10.1, 12.1, 1.2, 0.5)])
+            out_dir = Path(td) / "out"
+            argv = ["write_t2i_t2v_report.py", "--root", str(root),
+                    "--out-html", str(out_dir / "report.html"),
+                    "--out-metrics", str(out_dir / "metrics.json")]
+            with mock.patch.object(sys, "argv", argv):
+                rc = main()
+            self.assertEqual(rc, 0)
+            payload = json.loads((out_dir / "metrics.json").read_text(encoding="utf-8"))
+            self.assertEqual([u["name"] for u in payload["units"]], ["baseline_0"])
+            self.assertEqual([u["name"] for u in payload["recheck_units"]], ["baseline_0_recheck"])
+            html = (out_dir / "report.html").read_text(encoding="utf-8")
+            self.assertIn("复测单元", html)
+
+    def test_t2i_html_has_new_sections_and_pixel_consistency(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            base = self._unit(root, "baseline_0", [
+                _t2i_row("a", 100.0, 10.0, 12.0, 1.2, 0.5, pixel="px-a"),
+                _t2i_row("b", 120.0, 10.5, 12.5, 1.3, 0.6, pixel="px-b"),
+            ], mem_metrics={"mode": "record_only", "flags": ["gate_unmet"],
+                           "gate": {"avail_gib": "18.8", "wired_gib": "14.7",
+                                    "min_avail_gib": 24, "max_wired_gib": 16, "met": False},
+                           "swapin_pages": "0", "excess_mean_s": "22.9",
+                           "excess_max_s": "28.5", "watchdog_low_mem_observed": False})
+            cpu = self._unit(root, "cpu_20", [
+                _t2i_row("a", 200.0, 20.0, 24.0, 2.0, 9.0, pixel="px-a"),
+                _t2i_row("b", 240.0, 21.0, 25.0, 2.1, 9.5, pixel="px-b-changed"),
+            ])
+            out = root / "report.html"
+            build_html([base, cpu], "t2i", "t2i_20261221_000000", out, root=root)
+            html = out.read_text(encoding="utf-8")
+            for key in ("生图专属指标", "内存观测", "画面一致性"):
+                self.assertIn(key, html)
+            self.assertIn("baseline_0", html)
+            self.assertIn("cpu_20", html)
+            self.assertIn("px-b-changed"[:12], html)     # 不一致的像素指纹会列出
+            # 只加表格，不加图：新增章节里不得出现 SVG（原有图表数量不受影响）
+            t2i_block = html[html.index("生图专属指标"):].split("七、结论与注意事项")[0]
+            self.assertNotIn("<svg", t2i_block)
+            self.assertGreaterEqual(html.count('<svg class="chart-svg"'), 1)
+
+    def test_mem_metrics_absent_keeps_old_reports_unchanged(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            base = self._unit(root, "baseline_0", [_t2i_row("a", 100.0, 10.0, 12.0, 1.2, 0.5)])
+            out = root / "report.html"
+            build_html([base], "t2i", "t2i_20261221_000000", out, root=root)
+            html = out.read_text(encoding="utf-8")
+            self.assertIn("生图专属指标", html)          # 生图表照常出
+            self.assertNotIn("内存观测", html)           # 没有 mem_metrics.json → 不出该表
 
 if __name__ == "__main__":
     unittest.main()

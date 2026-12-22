@@ -1,7 +1,13 @@
 # -*- coding: utf-8 -*-
-"""资源竞争 sweep 脚本的题目口径静态测试。"""
-from pathlib import Path
+"""资源竞争 sweep 脚本测试：文本线/生视频为口径静态测试，生图为真跑行为测试。"""
+import hashlib
+import json
+import os
+import subprocess
+import sys
+import tempfile
 import unittest
+from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 
@@ -110,6 +116,345 @@ class TestStressSweepScripts(unittest.TestCase):
         # dry 模式只预览不杀；TERM 不退才升级 SIGKILL
         self.assertIn('if [ "$KILL_EXTRA" = "dry" ]; then', text)
         self.assertIn("kill -9", text)
+
+
+# ---------------------------------------------------------------------------
+# 生图 sweep（tools/stress_sweep_t2i.sh v2）：用假 PY 真跑脚本，验证行为而非源码文本
+# ---------------------------------------------------------------------------
+
+_FAKE_PY = r'''#!__PYTHON__
+import json, os, sys, time
+
+argv = sys.argv[1:]
+log = os.environ.get("FAKE_PY_LOG")
+if log:
+    with open(log, "a", encoding="utf-8") as f:
+        f.write(json.dumps(argv, ensure_ascii=False) + "\n")
+
+if argv and argv[0] == "-c":
+    # sweep 用 "$PY" -c 读 workload.jsonl 算 excess → 这类片段必须真跑；
+    # preflight 的 `import numpy, mlx.core` 探测则直接放行。
+    if len(argv) > 1 and "excess_s" in argv[1]:
+        os.execv(__PYTHON_REPR__, [__PYTHON_REPR__, "-c", argv[1]] + argv[2:])
+    sys.exit(0)
+
+if argv and argv[0].endswith("bench_t2i.py"):
+    if "--dry-run" in argv:
+        sys.exit(0)
+
+    def opt(name, default=None):
+        return argv[argv.index(name) + 1] if name in argv else default
+
+    out = opt("--out")
+    counters = opt("--live-counters-file")
+    if out:
+        os.makedirs(out, exist_ok=True)
+    if counters:
+        os.makedirs(os.path.dirname(counters) or ".", exist_ok=True)
+        n = int(os.environ.get("FAKE_BENCH_N", "10"))
+        with open(counters, "w", encoding="utf-8") as f:
+            for i in range(n):
+                f.write(json.dumps({
+                    "prompt_id": "p%02d" % i, "task": "t2i", "error": None,
+                    "end_to_end_s": 1.0, "steps": 30,
+                    "denoise_total_s": 100.0, "denoise_step_p50_s": 3.0,
+                    "excess_s": 1.0,
+                }, ensure_ascii=False) + "\n")
+    time.sleep(float(os.environ.get("FAKE_BENCH_SLEEP", "0")))
+    sys.exit(0)
+
+if argv and argv[0].endswith("snapshot_t2i_env.py"):
+    os.execv(__PYTHON_REPR__, [__PYTHON_REPR__] + argv)
+
+sys.exit(0)
+'''
+
+
+class TestT2iSweep(unittest.TestCase):
+    """真跑 stress_sweep_t2i.sh（假 PY + 临时产物），验证档位循环 / 口径参数 / 内存保护行为。"""
+
+    SCRIPT = ROOT / "tools/stress_sweep_t2i.sh"
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="t2i_sweep_"))
+        self.log = self.tmp / "py_calls.jsonl"
+        self.model = self.tmp / "model"
+        (self.model / "transformer").mkdir(parents=True)
+        (self.model / "transformer" / "w.safetensors").write_bytes(b"weights")
+        (self.model / "config.json").write_text('{"a": 1}', encoding="utf-8")
+        self.manifest = self.tmp / "manifest.jsonl"
+        self.manifest.write_text(
+            "".join(json.dumps({"prompt_id": "p%02d" % i, "prompt": "x %d" % i, "seed": 42 + i}) + "\n"
+                    for i in range(10)), encoding="utf-8")
+        self.cal = self.tmp / "cal.json"
+        self.cal.write_text('{"workers": [1, 2]}', encoding="utf-8")
+        self.artifacts = self.tmp / "artifacts"
+        self.artifacts.mkdir()
+        self.fake_py = self.tmp / "fake_python"
+        body = (_FAKE_PY.replace("__PYTHON_REPR__", repr(sys.executable))
+                .replace("__PYTHON__", sys.executable))
+        self.fake_py.write_text(body, encoding="utf-8")
+        self.fake_py.chmod(0o755)
+
+    def _env(self, **over):
+        env = dict(os.environ)
+        env.update({
+            "PY": str(self.fake_py),
+            "FAKE_PY_LOG": str(self.log),
+            "MANIFEST": str(self.manifest),
+            "CALIBRATION_FILE": str(self.cal),
+            "ARTIFACT_ROOT": str(self.artifacts),
+            "PM_FILE": str(self.tmp / "pm.txt"),
+            "MODEL_PATH": str(self.model),
+            "MODEL_REPO": "Qwen/Qwen-Image",
+            "MODEL_REVISION": "ea93a423",
+            "SWEEP_MODE": "units",
+            "UNITS": "baseline 0",
+            "COOLDOWN_S": "0",
+            "STRESSOR_SETTLE_S": "0",
+            "STOP_SETTLE_S": "0",
+            "STOP_ON_FAIL": "0",
+        })
+        for k, v in over.items():
+            env[k] = str(v)
+        return env
+
+    def _run(self, **over):
+        return subprocess.run(["bash", str(self.SCRIPT)], capture_output=True, text=True,
+                              env=self._env(**over), cwd=str(ROOT), timeout=180)
+
+    def _calls(self):
+        if not self.log.exists():
+            return []
+        return [json.loads(line) for line in self.log.read_text(encoding="utf-8").splitlines() if line.strip()]
+
+    def _bench_calls(self, dry_run=False):
+        out = []
+        for argv in self._calls():
+            if argv and argv[0].endswith("bench_t2i.py") and (("--dry-run" in argv) == dry_run):
+                out.append(argv)
+        return out
+
+    @staticmethod
+    def _opts(argv):
+        d = {}
+        i = 0
+        while i < len(argv):
+            if argv[i].startswith("--") and i + 1 < len(argv) and not argv[i + 1].startswith("--"):
+                d[argv[i]] = argv[i + 1]
+                i += 2
+            else:
+                i += 1
+        return d
+
+    def _read_jsonl(self, path):
+        return [json.loads(line) for line in Path(path).read_text(encoding="utf-8").splitlines()
+                if line.strip()]
+
+    def _out_dir(self):
+        dirs = sorted(self.artifacts.glob("stress_sweep_t2i_*"))
+        self.assertEqual(len(dirs), 1, f"产物目录数量异常: {dirs}")
+        return dirs[0]
+
+    def _run_log(self):
+        return (self._out_dir() / "run.log").read_text(encoding="utf-8")
+
+    # ---- 口径参数 --------------------------------------------------------
+
+    def test_bench_invocation_carries_explicit_model_path_and_params(self):
+        r = self._run()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        calls = self._bench_calls()
+        self.assertEqual(len(calls), 1, self._calls())
+        o = self._opts(calls[0])
+        self.assertEqual(o["--model-path"], str(self.model))
+        self.assertEqual(o["--model-repo"], "Qwen/Qwen-Image")
+        self.assertEqual(o["--model-revision"], "ea93a423")
+        self.assertEqual(o["--quant"], "8bit")
+        self.assertEqual(o["--resolution"], "1024x1024")
+        self.assertEqual(o["--steps"], "30")
+        self.assertEqual(o["--guidance"], "4.0")
+        self.assertEqual(o["--scheduler"], "linear")
+        self.assertEqual(o["--negative-prompt"], " ")
+        self.assertEqual(o["--batch-size"], "1")
+        self.assertEqual(o["--warmup"], "1")
+        self.assertTrue(o["--live-counters-file"].endswith("/baseline_0/workload.jsonl"))
+        self.assertTrue(o["--out"].endswith("/baseline_0/bench"))
+        # preflight 必须用 --dry-run 先验清单与口径（不加载权重）
+        self.assertEqual(len(self._bench_calls(dry_run=True)), 1)
+
+    def test_no_sweep_level_prewarm_dir(self):
+        # mflux 每档新进程 → 预热图由 bench 在档内出；sweep 不得再有 prewarm 阶段
+        r = self._run()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        for argv in self._bench_calls():
+            self.assertNotIn("prewarm", self._opts(argv).get("--out", ""))
+
+    def test_env_json_records_model_and_params(self):
+        r = self._run()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        env = json.loads((self._out_dir() / "env.json").read_text(encoding="utf-8"))
+        self.assertEqual(env["model"]["path"], str(self.model))
+        self.assertTrue(env["model"]["exists"])
+        self.assertEqual(env["model"]["repo"], "Qwen/Qwen-Image")
+        self.assertEqual(env["model"]["revision"], "ea93a423")
+        self.assertTrue(any(f["path"].endswith("w.safetensors") for f in env["model"]["files"]))
+        self.assertEqual(env["params"]["steps"], 30)
+        self.assertEqual(env["params"]["resolution"], "1024x1024")
+        self.assertEqual(env["params"]["warmup"], 1)
+        self.assertIsNotNone(env["manifest"]["sha256"])
+        self.assertTrue(env["calibration_file"]["exists"])
+
+    # ---- 前置检查 --------------------------------------------------------
+
+    def test_aborts_when_model_dir_missing(self):
+        r = self._run(MODEL_PATH=str(self.tmp / "nope"))
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("权重", r.stderr + r.stdout)
+        self.assertEqual(self._bench_calls(), [])
+
+    def test_aborts_when_manifest_line_count_wrong(self):
+        self.manifest.write_text(
+            "".join(json.dumps({"prompt_id": "p%02d" % i, "prompt": "x", "seed": i}) + "\n"
+                    for i in range(9)), encoding="utf-8")
+        r = self._run()
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("10", r.stderr + r.stdout)
+        self.assertEqual(self._bench_calls(), [])
+
+    # ---- 档位 ------------------------------------------------------------
+
+    def test_full_mode_runs_13_tiers_without_baseline_recheck(self):
+        r = self._run(SWEEP_MODE="full")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        units = [Path(self._opts(a)["--out"]).parent.name for a in self._bench_calls()]
+        expected = ["baseline_0"] + [f"{d}_{t}" for d in ("cpu", "gpu", "bandwidth") for t in (20, 40, 60, 80)]
+        self.assertEqual(sorted(units), sorted(expected))
+        self.assertEqual(len(units), 13)
+        self.assertFalse(any("recheck" in u for u in units))
+        self.assertIn("units_ok=13", self._run_log())
+
+    def test_smoke_mode_runs_four_key_tiers(self):
+        r = self._run(SWEEP_MODE="smoke")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        units = sorted(Path(self._opts(a)["--out"]).parent.name for a in self._bench_calls())
+        self.assertEqual(units, ["bandwidth_60", "baseline_0", "cpu_60", "gpu_60"])
+
+    # ---- 内存保护 --------------------------------------------------------
+
+    # ---- 内存观测：只记录、不拦截（2026-12-21 决定）------------------------
+
+    def test_gate_records_but_does_not_skip_tier(self):
+        # 门槛不满足也照常开跑；结果只写 run.log 与 mem_metrics.json
+        r = self._run(GATE_MIN_AVAIL_GIB="999999")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(len(self._bench_calls()), 1)
+        self.assertIn("units_ok=1", self._run_log())
+        metrics = json.loads((self._out_dir() / "baseline_0" / "mem_metrics.json")
+                             .read_text(encoding="utf-8"))
+        self.assertEqual(metrics["mode"], "record_only")
+        self.assertIs(metrics["gate"]["met"], False)
+        self.assertIn("gate_unmet", metrics["flags"])
+
+    def test_watchdog_records_but_does_not_kill(self):
+        r = self._run(WATCHDOG_AVAIL_GIB="999999", WATCHDOG_HOLD_S="0", WATCHDOG_POLL_S="1",
+                      FAKE_BENCH_SLEEP="20")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        unit = self._out_dir() / "baseline_0"
+        self.assertTrue(unit.is_dir())                       # 单元没被改名/移走
+        self.assertEqual(len(self._read_jsonl(unit / "workload.jsonl")), 10)   # bench 正常跑完
+        self.assertIn("bench_rc=0", self._run_log())
+        self.assertTrue((unit / "watchdog.low_mem_observed").exists())
+        self.assertEqual(list(self._out_dir().glob("contaminated_*")), [])
+        metrics = json.loads((unit / "mem_metrics.json").read_text(encoding="utf-8"))
+        self.assertIs(metrics["watchdog_low_mem_observed"], True)
+        self.assertIn("watchdog_low_mem", metrics["flags"])
+
+    def test_no_contaminated_dir_and_no_retry_when_thresholds_exceeded(self):
+        r = self._run(SWEEP_MODE="full", MAX_EXCESS_S="0", MAX_EXCESS_MEAN_S="0")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(len(self._bench_calls()), 13)       # 每档只跑一次，不重跑
+        self.assertEqual(list(self._out_dir().glob("contaminated_*")), [])
+        files = sorted(self._out_dir().glob("*/mem_metrics.json"))
+        self.assertEqual(len(files), 13)
+        m = json.loads(files[0].read_text(encoding="utf-8"))
+        self.assertEqual(m["mode"], "record_only")
+        self.assertIn("excess_over", m["flags"])
+        self.assertNotIn("mem_contaminated.json", files[0].read_text(encoding="utf-8"))
+
+    def test_mem_guard_env_is_ignored_with_warning(self):
+        r = self._run(MEM_GUARD="strict")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(len(self._bench_calls()), 1)
+        self.assertIn("MEM_GUARD", self._run_log())
+
+    def test_no_name_based_kill(self):
+        # 红线：不得按名杀进程；且只记录不拦截 → 不得再对 bench 进程发信号
+        text = self.SCRIPT.read_text(encoding="utf-8")
+        self.assertNotIn("pkill", text)
+        self.assertNotIn("killall", text)
+        self.assertNotIn('kill -TERM "$bench_pid"', text)
+        self.assertNotIn('kill -KILL "$bench_pid"', text)
+
+
+class TestSnapshotT2iEnv(unittest.TestCase):
+    SCRIPT = ROOT / "tools/snapshot_t2i_env.py"
+
+    def _run(self, **over):
+        d = Path(tempfile.mkdtemp(prefix="snap_t2i_"))
+        model = d / "model"
+        (model / "transformer").mkdir(parents=True)
+        (model / "transformer" / "w.safetensors").write_bytes(b"weights")
+        (model / "config.json").write_text('{"a": 1}', encoding="utf-8")
+        manifest = d / "manifest.jsonl"
+        manifest.write_text('{"prompt_id": "a"}\n', encoding="utf-8")
+        cal = d / "cal.json"
+        cal.write_text('{"x": 1}', encoding="utf-8")
+        out = d / "env.json"
+        argv = [sys.executable, str(self.SCRIPT), "--out", str(out), "--repo", str(ROOT),
+                "--manifest", str(manifest), "--calibration-file", str(cal),
+                "--model-path", str(model), "--model-repo", "Qwen/Qwen-Image",
+                "--model-revision", "ea93a423", "--params-json", '{"steps": 30}']
+        for k, v in over.items():
+            argv.append(k)
+            if v is not None:
+                argv.append(str(v))
+        r = subprocess.run(argv, capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        return json.loads(out.read_text(encoding="utf-8"))
+
+    def test_records_model_files_manifest_and_params(self):
+        env = self._run()
+        self.assertEqual(env["model"]["path"].split("/")[-1], "model")
+        self.assertTrue(env["model"]["exists"])
+        self.assertEqual(env["model"]["repo"], "Qwen/Qwen-Image")
+        files = {Path(f["path"]).name: f for f in env["model"]["files"]}
+        self.assertIn("w.safetensors", files)
+        self.assertIn("config.json", files)
+        self.assertEqual(files["w.safetensors"]["size_bytes"], len(b"weights"))
+        self.assertIsNone(files["w.safetensors"].get("sha256"))     # 默认不算 sha256
+        self.assertIsNotNone(env["manifest"]["sha256"])
+        self.assertTrue(env["calibration_file"]["exists"])
+        self.assertEqual(env["params"]["steps"], 30)
+        for key in ("mflux_version", "mlx_version", "numpy_version"):
+            self.assertIn(key, env)
+
+    def test_hash_weights_adds_sha256(self):
+        env = self._run(**{"--hash-weights": None})
+        files = {Path(f["path"]).name: f for f in env["model"]["files"]}
+        self.assertEqual(files["w.safetensors"]["sha256"],
+                         hashlib.sha256(b"weights").hexdigest())
+
+    def test_missing_model_dir_is_recorded_not_fatal(self):
+        d = Path(tempfile.mkdtemp(prefix="snap_t2i_missing_"))
+        out = d / "env.json"
+        r = subprocess.run(
+            [sys.executable, str(self.SCRIPT), "--out", str(out), "--repo", str(ROOT),
+             "--model-path", str(d / "nope")], capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        env = json.loads(out.read_text(encoding="utf-8"))
+        self.assertFalse(env["model"]["exists"])
+        self.assertEqual(env["model"]["files"], [])
 
 
 if __name__ == "__main__":

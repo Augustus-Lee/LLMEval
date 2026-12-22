@@ -25,9 +25,16 @@ from unittest import mock
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from tools.bench_t2i import (  # noqa: E402
+    MfluxPipe as t2i_MfluxPipe,
+    TimingCallback as t2i_TimingCallback,
+    TimingCollector as t2i_TimingCollector,
+    _denoise_metrics as t2i_denoise_metrics,
+    _dtype_name as t2i_dtype_name,
+    _first_step_ratio as t2i_first_step_ratio,
     _parse_resolution as t2i_parse_resolution,
-    load_manifest as t2i_load_manifest,
+    _pct as t2i_pct,
     _sha256_file as t2i_sha256_file,
+    load_manifest as t2i_load_manifest,
     main as t2i_main,
 )
 from tools.bench_t2v import (  # noqa: E402
@@ -149,6 +156,7 @@ class TestT2iPure(unittest.TestCase):
                          hashlib.sha256(b"hello").hexdigest())
 
     def test_dry_run_lists_items(self):
+        # dry-run 不需要权重：不得因为缺 --model-path 而失败。
         d, path = _write_manifest([
             '{"prompt_id": "t2i_01", "prompt": "a red apple", "seed": 42}',
         ])
@@ -167,41 +175,671 @@ class TestT2iPure(unittest.TestCase):
         ])
         err = io.StringIO()
         with contextlib.redirect_stderr(err):
-            rc = t2i_main(["--manifest", path, "--out", os.path.join(d, "bench")])
+            rc = t2i_main(["--manifest", path, "--out", os.path.join(d, "bench"),
+                           "--model-path", "/models/qwen-image-8bit"])
         self.assertEqual(rc, 1)
         self.assertIn("mflux", err.getvalue())
 
-    def test_main_writes_per_prompt_json(self):
-        class _FakeImage:
-            def save(self, path):
-                with open(path, "wb") as f:
-                    f.write(b"x")
 
-        class _FakePipe:
-            def __init__(self, *args, **kwargs):
-                pass
+# ---------------------------------------------------------------------------
+# 生图 harness（bench_t2i v2）：口径守卫 / 计时 hook / 预热 / 记录字段
+# ---------------------------------------------------------------------------
 
-            def load(self):
-                return 1.5
+_T2I_METRICS_FULL = {
+    "text_encode_s": 0.5,
+    "first_step_s": 6.0,
+    "denoise_step_s_list": [5.0, 5.1, 4.9],
+    "denoise_step_s": 5.0,
+    "denoise_step_p50_s": 5.0,
+    "denoise_step_p95_s": 5.1,
+    "denoise_total_s": 156.0,
+    "excess_s": 6.0,
+    "vae_decode_s": 2.0,
+    "postprocess_s": 0.4,
+    "mlx_peak_memory_gb": 41.5,
+    "mlx_active_memory_gb": 38.0,
+    "timing_source": "mflux_callbacks",
+    "missing_hooks": [],
+}
 
-            def generate(self, prompt, seed):
-                return _FakeImage()
+_T2I_WARMUP_PROMPT = "a photo of a red apple on a wooden table"
 
-        d, path = _write_manifest([
-            '{"prompt_id": "t2i_01", "prompt": "a red apple", "seed": 42}',
+
+class _FakePil:
+    def __init__(self, payload=b"\x00\x01\x02"):
+        self._payload = payload
+
+    def tobytes(self):
+        return self._payload
+
+
+class _FakeImage:
+    """模拟 mflux GeneratedImage：``.image`` 是 PIL，save(path, overwrite=...) 写文件。"""
+
+    def __init__(self, pixel_bytes=b"\x00\x01\x02", file_bytes=b"PNG-BYTES"):
+        self.image = _FakePil(pixel_bytes)
+        self._file_bytes = file_bytes
+        self.save_calls = []
+
+    def save(self, path, overwrite=False):
+        self.save_calls.append({"path": path, "overwrite": overwrite})
+        with open(path, "wb") as f:
+            f.write(self._file_bytes)
+
+
+class _ScriptedPipe:
+    """main() 用的假 pipe：可脚本化每张耗时 / 失败 / last_metrics。"""
+
+    instances = []
+    sleeps = []
+    metrics = dict(_T2I_METRICS_FULL)
+    fail_prompts = ()
+    bits = 8
+    timing_source = "mflux_callbacks"
+    missing_hooks = ()
+
+    def __init__(self, *args, **kwargs):
+        self.init_kwargs = kwargs
+        self.calls = []
+        self.images = []
+        self.cleanup_calls = []
+        self._sleeps = list(_ScriptedPipe.sleeps)
+        self._metrics = dict(_ScriptedPipe.metrics)
+        _ScriptedPipe.instances.append(self)
+
+    def cleanup(self, mode="gc-cache"):
+        self.cleanup_calls.append(mode)
+
+    def load(self):
+        return 1.5
+
+    def generate(self, prompt, seed):
+        self.calls.append({"prompt": prompt, "seed": seed})
+        if self._sleeps:
+            time.sleep(self._sleeps.pop(0))
+        if prompt in _ScriptedPipe.fail_prompts:
+            raise RuntimeError("boom: " + prompt)
+        image = _FakeImage()
+        self.images.append(image)
+        return image
+
+    @property
+    def last_metrics(self):
+        return dict(self._metrics)
+
+
+class _FakeMx:
+    def __init__(self):
+        self.evals = []
+        self.reset_peak_calls = 0
+        self.clear_cache_calls = 0
+
+    def eval(self, *args):
+        self.evals.append(args)
+
+    def reset_peak_memory(self):
+        self.reset_peak_calls += 1
+
+    def get_peak_memory(self):
+        return 3 * 1024 ** 3
+
+    def get_active_memory(self):
+        return 2 * 1024 ** 3
+
+    def clear_cache(self):
+        self.clear_cache_calls += 1
+
+
+class _FakeRegistry:
+    """按 mflux CallbackRegistry 的规则分派（按 hasattr 归类 + 关键字调用）。"""
+
+    def __init__(self):
+        self.registered = []
+
+    def register(self, callback):
+        self.registered.append(callback)
+
+    def start(self, seed, prompt, config):
+        return _FakeGenerationContext(self, seed, prompt, config)
+
+
+class _FakeGenerationContext:
+    def __init__(self, registry, seed, prompt, config):
+        self._r = registry
+        self._seed = seed
+        self._prompt = prompt
+        self._config = config
+
+    def before_loop(self, latents):
+        for cb in self._r.registered:
+            if hasattr(cb, "call_before_loop"):
+                cb.call_before_loop(seed=self._seed, prompt=self._prompt, latents=latents,
+                                    config=self._config, canny_image=None, depth_image=None,
+                                    control_images=None)
+
+    def in_loop(self, t, latents, time_steps=None):
+        for cb in self._r.registered:
+            if hasattr(cb, "call_in_loop"):
+                cb.call_in_loop(t=t, seed=self._seed, prompt=self._prompt, latents=latents,
+                                config=self._config, time_steps=time_steps)
+
+    def after_loop(self, latents):
+        for cb in self._r.registered:
+            if hasattr(cb, "call_after_loop"):
+                cb.call_after_loop(seed=self._seed, prompt=self._prompt, latents=latents,
+                                   config=self._config)
+
+
+class _FakePromptEncoder:
+    @staticmethod
+    def encode_prompt(prompt, negative_prompt, prompt_cache, qwen_tokenizer, qwen_text_encoder):
+        return ("pe", "pm", "ne", "nm")
+
+
+class _FakeVAEUtil:
+    @staticmethod
+    def decode(vae, latent, tiling_config=None):
+        return "decoded"
+
+
+class _FakeImageUtil:
+    embed_metadata_enabled = True
+
+    @staticmethod
+    def to_image(decoded_latents, config, seed, prompt, quantization, generation_time, **kw):
+        return _FakeImage()
+
+
+class _FakeModelConfig:
+    @staticmethod
+    def qwen_image():
+        return "cfg-qwen-image"
+
+
+class _FakeQwenModel:
+    """按 mflux QwenImage.generate_image 的调用顺序驱动 hook 与回调。"""
+
+    instances = []
+
+    def __init__(self, **kwargs):
+        self.init_kwargs = kwargs
+        self.bits = 8
+        self.callbacks = _FakeRegistry()
+        self.generate_calls = []
+        _FakeQwenModel.instances.append(self)
+
+    def generate_image(self, seed, prompt, num_inference_steps, height, width,
+                       guidance, scheduler, negative_prompt):
+        self.generate_calls.append({
+            "seed": seed, "prompt": prompt, "num_inference_steps": num_inference_steps,
+            "height": height, "width": width, "guidance": guidance,
+            "scheduler": scheduler, "negative_prompt": negative_prompt,
+        })
+        latents = "latents"
+        _FakePromptEncoder.encode_prompt(
+            prompt=prompt, negative_prompt=negative_prompt, prompt_cache={},
+            qwen_tokenizer=None, qwen_text_encoder=None)
+        ctx = self.callbacks.start(seed=seed, prompt=prompt, config="cfg")
+        ctx.before_loop(latents)
+        for t in range(num_inference_steps):
+            ctx.in_loop(t, latents)          # mflux：in_loop 在 mx.eval 之前
+        ctx.after_loop(latents)
+        decoded = _FakeVAEUtil.decode(vae="vae", latent=latents, tiling_config=None)
+        return _FakeImageUtil.to_image(decoded_latents=decoded, config="cfg", seed=seed,
+                                       prompt=prompt, quantization=self.bits, generation_time=1.0)
+
+
+class _StrictMx(_FakeMx):
+    """mlx 不会接受非数组对象：eval 到 GeneratedImage 必须抛错。"""
+
+    def eval(self, *args):
+        for a in args:
+            if isinstance(a, _FakeImage):
+                raise TypeError("mx.eval: expected array, got GeneratedImage")
+        super().eval(*args)
+
+
+def _fake_api(vae_util=_FakeVAEUtil, mx_cls=_FakeMx):
+    mx = mx_cls()
+    return {
+        "QwenImage": _FakeQwenModel,
+        "ModelConfig": _FakeModelConfig,
+        "ImageUtil": _FakeImageUtil,
+        "QwenPromptEncoder": _FakePromptEncoder,
+        "VAEUtil": vae_util,
+        "mx": mx,
+    }, mx
+
+
+class TestT2iHarness(unittest.TestCase):
+    def setUp(self):
+        _ScriptedPipe.instances = []
+        _ScriptedPipe.sleeps = []
+        _ScriptedPipe.metrics = dict(_T2I_METRICS_FULL)
+        _ScriptedPipe.fail_prompts = ()
+        _FakeQwenModel.instances = []
+        _FakeImageUtil.embed_metadata_enabled = True
+
+    def _manifest(self, n=3):
+        return _write_manifest([
+            json.dumps({"prompt_id": f"t2i_{i:02d}", "benchmark": "GenEval",
+                        "category": "single_object", "prompt": f"a photo of thing {i}",
+                        "seed": 42 + i})
+            for i in range(n)
         ])
-        out_dir = os.path.join(d, "bench")
+
+    def _run_main(self, extra, n=3, out=None):
+        d, path = self._manifest(n)
+        out_dir = out or os.path.join(d, "bench")
+        live = os.path.join(d, "workload.jsonl")
+        argv = ["--manifest", path, "--out", out_dir, "--model-path", "/models/qwen-image-8bit",
+                "--live-counters-file", live] + extra
         with mock.patch("tools.bench_t2i._import_mflux", return_value=object()), \
-                mock.patch("tools.bench_t2i.MfluxPipe", _FakePipe):
-            rc = t2i_main(["--manifest", path, "--out", out_dir])
+                mock.patch("tools.bench_t2i.MfluxPipe", _ScriptedPipe):
+            rc = t2i_main(argv)
+        return rc, out_dir, live
+
+    def _read_jsonl(self, path):
+        with open(path, encoding="utf-8") as f:
+            return [json.loads(line) for line in f if line.strip()]
+
+    # ---- 口径守卫 --------------------------------------------------------
+
+    def test_missing_model_path_fails_without_touching_mflux(self):
+        # 缺 --model-path 必须直接失败：不得回退 mflux 的 qwen-image 别名（= Qwen-Image-2512）。
+        d, path = self._manifest(1)
+        err = io.StringIO()
+        with mock.patch("tools.bench_t2i._import_mflux") as imp:
+            with contextlib.redirect_stderr(err):
+                rc = t2i_main(["--manifest", path, "--out", os.path.join(d, "bench")])
+        self.assertEqual(rc, 1)
+        self.assertIn("--model-path", err.getvalue())
+        imp.assert_not_called()
+
+    def test_unknown_quant_is_rejected(self):
+        d, path = self._manifest(1)
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            rc = t2i_main(["--manifest", path, "--out", os.path.join(d, "bench"),
+                           "--model-path", "/m", "--quant", "3bit"])
+        self.assertEqual(rc, 1)
+        self.assertIn("3bit", err.getvalue())
+
+    def test_batch_size_must_be_one(self):
+        d, path = self._manifest(1)
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            rc = t2i_main(["--manifest", path, "--out", os.path.join(d, "bench"),
+                           "--model-path", "/m", "--batch-size", "2"])
+        self.assertEqual(rc, 1)
+        self.assertIn("batch", err.getvalue().lower())
+
+    # ---- 记录字段 --------------------------------------------------------
+
+    def test_scored_record_fields_and_names(self):
+        rc, out_dir, _live = self._run_main(["--warmup", "0"], n=1)
         self.assertEqual(rc, 0)
-        rec_path = os.path.join(out_dir, "t2i_01.json")
-        self.assertTrue(os.path.exists(rec_path))
-        with open(rec_path, encoding="utf-8") as f:
+        with open(os.path.join(out_dir, "t2i_00.json"), encoding="utf-8") as f:
             rec = json.load(f)
+        self.assertEqual(rec["task"], "t2i")
+        self.assertFalse(rec["is_warmup"])
+        self.assertEqual(rec["index_in_tier"], 0)
+        self.assertEqual(rec["model_path"], "/models/qwen-image-8bit")
+        self.assertEqual(rec["quantization"], "8bit")
+        self.assertEqual(rec["quantization_bits"], 8)
+        self.assertEqual(rec["resolution"], "1024x1024")
+        self.assertEqual(rec["steps"], 30)
+        self.assertEqual(rec["guidance"], 4.0)
+        self.assertEqual(rec["scheduler"], "linear")
+        self.assertEqual(rec["negative_prompt"], " ")
+        self.assertEqual(rec["batch_size"], 1)
         self.assertEqual(rec["model_load_s"], 1.5)
+        # 分段字段名必须与 write_t2i_t2v_report.py 的 _SEG_FIELDS 对齐
+        self.assertEqual(rec["text_encode_s"], 0.5)
+        self.assertEqual(rec["first_step_s"], 6.0)
+        self.assertEqual(rec["denoise_step_s"], 5.0)
+        self.assertEqual(rec["denoise_step_p50_s"], 5.0)
+        self.assertEqual(rec["denoise_step_p95_s"], 5.1)
+        self.assertEqual(rec["denoise_total_s"], 156.0)
+        self.assertEqual(rec["excess_s"], 6.0)
+        self.assertEqual(rec["vae_decode_s"], 2.0)
+        self.assertEqual(rec["postprocess_s"], 0.4)
+        self.assertEqual(rec["mlx_peak_memory_gb"], 41.5)
+        self.assertEqual(rec["first_step_ratio"], 1.2)          # 6.0 / 5.0
+        self.assertTrue(rec["is_warm"])
+        self.assertEqual(rec["timing_source"], "mflux_callbacks")
+        self.assertNotIn("denoise_step_s_p50", rec)             # 旧字段名已废弃
+        self.assertNotIn("denoise_step_s_p95", rec)
+        # 逐条墙钟窗口（用于把 monitor 样本切窗到「加载 / 预热 / 计分」）
+        self.assertLessEqual(rec["started_at_epoch"], rec["ended_at_epoch"])
+        self.assertIsNotNone(rec["end_to_end_s"])
+        self.assertIsNotNone(rec["generate_s"])
+        self.assertIsNotNone(rec["save_s"])
         self.assertIsNone(rec["error"])
-        self.assertTrue(os.path.exists(os.path.join(out_dir, "t2i_01.png")))
+
+    def test_pixel_and_file_hashes_are_different_fingerprints(self):
+        # pixel_sha256 必须取像素字节，不得退化成文件字节（EXIF 会让文件 hash 每次都不同）。
+        rc, out_dir, _live = self._run_main(["--warmup", "0"], n=1)
+        self.assertEqual(rc, 0)
+        with open(os.path.join(out_dir, "t2i_00.json"), encoding="utf-8") as f:
+            rec = json.load(f)
+        self.assertEqual(rec["pixel_sha256"], hashlib.sha256(b"\x00\x01\x02").hexdigest())
+        self.assertEqual(rec["output_sha256"], hashlib.sha256(b"PNG-BYTES").hexdigest())
+        self.assertNotEqual(rec["pixel_sha256"], rec["output_sha256"])
+
+    def test_save_uses_overwrite(self):
+        # mflux 默认 overwrite=False 会给重名文件加 _1 后缀 → 跨档产物对不上，必须显式 True。
+        rc, out_dir, _live = self._run_main(["--warmup", "0"], n=1)
+        self.assertEqual(rc, 0)
+        image = _ScriptedPipe.instances[-1].images[-1]
+        self.assertEqual(image.save_calls, [{
+            "path": os.path.join(out_dir, "t2i_00.png"), "overwrite": True,
+        }])
+
+    def test_missing_hooks_stay_null_without_estimation(self):
+        _ScriptedPipe.metrics = dict(_T2I_METRICS_FULL,
+                                     vae_decode_s=None, timing_source="partial:vae_decode",
+                                     missing_hooks=["vae_decode"])
+        rc, out_dir, _live = self._run_main(["--warmup", "0"], n=1)
+        self.assertEqual(rc, 0)
+        with open(os.path.join(out_dir, "t2i_00.json"), encoding="utf-8") as f:
+            rec = json.load(f)
+        self.assertIsNone(rec["vae_decode_s"])
+        self.assertEqual(rec["timing_source"], "partial:vae_decode")
+        self.assertEqual(rec["missing_hooks"], ["vae_decode"])
+        self.assertEqual(rec["text_encode_s"], 0.5)     # 其余 hook 仍有效
+
+    def test_failed_image_is_recorded_and_rc_nonzero(self):
+        _ScriptedPipe.fail_prompts = ("a photo of thing 1",)
+        rc, out_dir, live = self._run_main(["--warmup", "0"], n=3)
+        self.assertEqual(rc, 1)
+        rows = self._read_jsonl(live)
+        self.assertEqual([r["prompt_id"] for r in rows], ["t2i_00", "t2i_01", "t2i_02"])
+        bad = rows[1]
+        self.assertIsNotNone(bad["error"])
+        self.assertIsNone(bad["end_to_end_s"])
+        self.assertIsNone(bad["output_path"])
+        self.assertIsNone(bad["pixel_sha256"])
+        self.assertFalse(os.path.exists(os.path.join(out_dir, "t2i_01.png")))
+        with open(os.path.join(out_dir, "run_summary.json"), encoding="utf-8") as f:
+            summary = json.load(f)
+        self.assertEqual(summary["n_scored"], 3)
+        self.assertEqual(summary["n_ok"], 2)
+
+    # ---- 预热与档级判据 --------------------------------------------------
+
+    def test_warmup_not_in_workload_and_summary_written(self):
+        rc, out_dir, live = self._run_main(["--warmup", "1"], n=3)
+        self.assertEqual(rc, 0)
+        rows = self._read_jsonl(live)
+        self.assertEqual([r["prompt_id"] for r in rows], ["t2i_00", "t2i_01", "t2i_02"])
+        self.assertTrue(all(r["is_warmup"] is False for r in rows))
+        warm_png = os.path.join(out_dir, "warmup", "warmup_01.png")
+        warm_json = os.path.join(out_dir, "warmup", "warmup_01.json")
+        self.assertTrue(os.path.exists(warm_png))
+        self.assertTrue(os.path.exists(warm_json))
+        with open(warm_json, encoding="utf-8") as f:
+            warm = json.load(f)
+        self.assertTrue(warm["is_warmup"])
+        self.assertEqual(warm["prompt_text"], _T2I_WARMUP_PROMPT)
+        self.assertEqual(warm["seed"], 1000)
+        with open(os.path.join(out_dir, "run_summary.json"), encoding="utf-8") as f:
+            summary = json.load(f)
+        self.assertEqual(summary["warmup_runs"], 1)
+        self.assertEqual(summary["warmup_end_to_end_s"], warm["end_to_end_s"])
+        self.assertEqual(summary["n_scored"], 3)
+        self.assertEqual(summary["n_ok"], 3)
+        self.assertIsNotNone(summary["scored_e2e_median_s"])
+        self.assertIsNotNone(summary["model_load_s"])
+        self.assertIsNotNone(summary["model_load_started_at_epoch"])
+        self.assertIsNotNone(summary["model_load_ended_at_epoch"])
+        # 预热图 prompt 不得与计分题重叠（否则命中 prompt_cache）
+        self.assertNotIn(_T2I_WARMUP_PROMPT, [r["prompt_text"] for r in rows])
+
+    def test_first_image_ratio_null_without_warmup(self):
+        rc, out_dir, _live = self._run_main(["--warmup", "0"], n=2)
+        self.assertEqual(rc, 0)
+        with open(os.path.join(out_dir, "run_summary.json"), encoding="utf-8") as f:
+            summary = json.load(f)
+        self.assertEqual(summary["warmup_runs"], 0)
+        self.assertIsNone(summary["warmup_end_to_end_s"])
+        self.assertIsNone(summary["first_image_ratio"])
+        self.assertIsNone(summary["tier_is_warm"])
+        self.assertFalse(os.path.isdir(os.path.join(out_dir, "warmup")))
+
+    def test_tier_flagged_cold_when_warmup_much_slower(self):
+        # 预热 0.10s vs 计分 [0.02, 0.02, 0.20]：中位数 ≈0.02 → ratio ≈5（用均值会 ≈1.25）
+        _ScriptedPipe.sleeps = [0.10, 0.02, 0.02, 0.20]
+        rc, out_dir, _live = self._run_main(["--warmup", "1"], n=3)
+        self.assertEqual(rc, 0)
+        with open(os.path.join(out_dir, "run_summary.json"), encoding="utf-8") as f:
+            summary = json.load(f)
+        self.assertGreater(summary["first_image_ratio"], 3.0)
+        self.assertFalse(summary["tier_is_warm"])
+
+    def test_tier_warm_when_warmup_matches_steady_state(self):
+        _ScriptedPipe.sleeps = [0.02, 0.02, 0.02, 0.02]
+        rc, out_dir, _live = self._run_main(["--warmup", "1"], n=3)
+        self.assertEqual(rc, 0)
+        with open(os.path.join(out_dir, "run_summary.json"), encoding="utf-8") as f:
+            summary = json.load(f)
+        self.assertGreater(summary["first_image_ratio"], 0.5)
+        self.assertLess(summary["first_image_ratio"], 2.0)
+        self.assertTrue(summary["tier_is_warm"])
+
+    # ---- 纯函数：分位数 / 去噪分段 ---------------------------------------
+
+    def test_pct_uses_nearest_rank(self):
+        self.assertEqual(t2i_pct([4, 1, 3, 2], 0.5), 3)     # sorted[min(int(4*0.5), 3)] = [1,2,3,4][2]
+        self.assertEqual(t2i_pct([4, 1, 3, 2], 0.95), 4)    # [1,2,3,4][min(int(3.8), 3)] = [3]
+        self.assertIsNone(t2i_pct([], 0.5))
+
+    def test_denoise_metrics_excludes_first_step(self):
+        m = t2i_denoise_metrics(loop_start=0.0, step_ts=[1.0, 2.0, 3.0, 4.0],
+                                loop_end=4.5, steps=4)
+        self.assertEqual(m["first_step_s"], 1.0)
+        self.assertEqual(m["denoise_step_s_list"], [1.0, 1.0, 1.0])   # 排除首步
+        self.assertEqual(m["denoise_step_s"], 1.0)
+        self.assertEqual(m["denoise_step_p50_s"], 1.0)
+        self.assertEqual(m["denoise_step_p95_s"], 1.0)
+        self.assertEqual(m["denoise_total_s"], 4.5)
+        self.assertEqual(m["excess_s"], 0.5)                          # 4.5 − 4 × 1.0
+
+    def test_denoise_metrics_null_without_callbacks(self):
+        m = t2i_denoise_metrics(loop_start=None, step_ts=[], loop_end=None, steps=30)
+        for key in ("first_step_s", "denoise_step_s_list", "denoise_step_s",
+                    "denoise_step_p50_s", "denoise_step_p95_s", "denoise_total_s", "excess_s"):
+            self.assertIsNone(m[key], key)
+
+    def test_dtype_name_strips_module_prefix(self):
+        # mflux 权重定义里 text_encoder.precision 是 mlx.core.bfloat16 → 记录里只留 bfloat16
+        class _Dtype:
+            def __str__(self):
+                return "mlx.core.bfloat16"
+
+        self.assertEqual(t2i_dtype_name(_Dtype()), "bfloat16")
+        self.assertEqual(t2i_dtype_name("bfloat16"), "bfloat16")
+        self.assertIsNone(t2i_dtype_name(None))
+
+    def test_first_step_ratio_null_when_p50_missing(self):
+        self.assertIsNone(t2i_first_step_ratio(6.0, None))
+        self.assertIsNone(t2i_first_step_ratio(None, 5.0))
+        self.assertIsNone(t2i_first_step_ratio(6.0, 0.0))
+        self.assertEqual(t2i_first_step_ratio(6.0, 5.0), 1.2)
+
+    def test_timing_callback_evals_before_timestamp(self):
+        # mflux 在 ctx.in_loop 之后才 mx.eval；hook 必须自己先 eval 再取时间戳。
+        order = []
+        ticks = iter([10.0, 11.0, 12.0, 13.0])
+
+        def clock():
+            order.append("ts")
+            return next(ticks)
+
+        def eval_fn(*args):
+            order.append("eval")
+
+        collector = t2i_TimingCollector()
+        cb = t2i_TimingCallback(collector, eval_fn, clock)
+        cb.call_before_loop(seed=1, prompt="p", latents="L", config="cfg",
+                            canny_image=None, depth_image=None, control_images=None)
+        cb.call_in_loop(t=0, seed=1, prompt="p", latents="L", config="cfg", time_steps=None)
+        cb.call_in_loop(t=1, seed=1, prompt="p", latents="L", config="cfg", time_steps=None)
+        cb.call_after_loop(seed=1, prompt="p", latents="L", config="cfg")
+        self.assertEqual(order, ["ts", "eval", "ts", "eval", "ts", "ts"])
+        self.assertEqual(collector.loop_start, 10.0)
+        self.assertEqual(collector.step_ts, [11.0, 12.0])
+        self.assertEqual(collector.loop_end, 13.0)
+
+    # ---- 真实入口装配（假 mflux API）------------------------------------
+
+    def test_load_disables_exif_and_uses_explicit_model_path(self):
+        api, _mx = _fake_api()
+        with mock.patch("tools.bench_t2i._resolve_mflux_api", return_value=api):
+            pipe = t2i_MfluxPipe(object(), 8, 1024, 1024, 30,
+                                 model_path="/models/qwen-image-8bit")
+            pipe.load()
+        self.assertIs(_FakeImageUtil.embed_metadata_enabled, False)
+        model = _FakeQwenModel.instances[-1]
+        self.assertEqual(model.init_kwargs["model_path"], "/models/qwen-image-8bit")
+        self.assertEqual(model.init_kwargs["quantize"], 8)
+        self.assertEqual(model.init_kwargs["model_config"], "cfg-qwen-image")
+        self.assertEqual(len(model.callbacks.registered), 1)     # 只有计时回调，不注册 MemorySaver
+        cb = model.callbacks.registered[0]
+        for name in ("call_before_loop", "call_in_loop", "call_after_loop"):
+            self.assertTrue(hasattr(cb, name), name)
+        self.assertEqual(pipe.missing_hooks, [])
+        self.assertEqual(pipe.timing_source, "mflux_callbacks")
+        self.assertEqual(pipe.bits, 8)
+
+    def test_generate_passes_explicit_params_and_records_segments(self):
+        api, mx = _fake_api()
+        with mock.patch("tools.bench_t2i._resolve_mflux_api", return_value=api):
+            pipe = t2i_MfluxPipe(object(), 8, 1024, 1024, 4,
+                                 model_path="/models/qwen-image-8bit",
+                                 guidance=4.0, scheduler="linear", negative_prompt=" ")
+            pipe.load()
+            image = pipe.generate("a cat", 42)
+        self.assertIsInstance(image, _FakeImage)
+        model = _FakeQwenModel.instances[-1]
+        self.assertEqual(model.generate_calls[-1], {
+            "seed": 42, "prompt": "a cat", "num_inference_steps": 4,
+            "height": 1024, "width": 1024, "guidance": 4.0,
+            "scheduler": "linear", "negative_prompt": " ",
+        })
+        m = pipe.last_metrics
+        self.assertEqual(m["timing_source"], "mflux_callbacks")
+        self.assertIsNotNone(m["text_encode_s"])
+        self.assertIsNotNone(m["first_step_s"])
+        self.assertEqual(len(m["denoise_step_s_list"]), 3)        # 4 步 → 排除首步后 3 段
+        self.assertIsNotNone(m["denoise_total_s"])
+        self.assertIsNotNone(m["vae_decode_s"])
+        self.assertIsNotNone(m["postprocess_s"])
+        self.assertEqual(m["mlx_peak_memory_gb"], 3.0)
+        self.assertEqual(m["mlx_active_memory_gb"], 2.0)
+        self.assertEqual(mx.reset_peak_calls, 1)
+        # 文本编码与 VAE 解码都必须显式 mx.eval 后才停表
+        self.assertIn(("pe", "pm", "ne", "nm"), mx.evals)
+        self.assertIn(("decoded",), mx.evals)
+
+    # ---- 每张后的清理策略（A/B 用）--------------------------------------
+
+    def test_cleanup_gc_cache_clears_mlx_cache(self):
+        api, mx = _fake_api()
+        with mock.patch("tools.bench_t2i._resolve_mflux_api", return_value=api):
+            pipe = t2i_MfluxPipe(object(), 8, 1024, 1024, 4, model_path="/m")
+            pipe.load()
+            pipe.cleanup("gc-cache")
+        self.assertEqual(mx.clear_cache_calls, 1)
+
+    def test_cleanup_gc_only_skips_clear_cache(self):
+        # 假设：每张后 mx.clear_cache() 会让下一张首步重新换页 → 只 gc 不清缓存
+        api, mx = _fake_api()
+        with mock.patch("tools.bench_t2i._resolve_mflux_api", return_value=api):
+            pipe = t2i_MfluxPipe(object(), 8, 1024, 1024, 4, model_path="/m")
+            pipe.load()
+            pipe.cleanup("gc")
+        self.assertEqual(mx.clear_cache_calls, 0)
+
+    def test_cleanup_none_does_nothing(self):
+        api, mx = _fake_api()
+        with mock.patch("tools.bench_t2i._resolve_mflux_api", return_value=api):
+            pipe = t2i_MfluxPipe(object(), 8, 1024, 1024, 4, model_path="/m")
+            pipe.load()
+            pipe.cleanup("none")
+        self.assertEqual(mx.clear_cache_calls, 0)
+
+    def test_default_image_cleanup_is_gc_cache_and_recorded(self):
+        rc, out_dir, _live = self._run_main(["--warmup", "0"], n=1)
+        self.assertEqual(rc, 0)
+        with open(os.path.join(out_dir, "t2i_00.json"), encoding="utf-8") as f:
+            rec = json.load(f)
+        self.assertEqual(rec["image_cleanup"], "gc-cache")
+        self.assertEqual(_ScriptedPipe.instances[-1].cleanup_calls, ["gc-cache"])
+        with open(os.path.join(out_dir, "run_summary.json"), encoding="utf-8") as f:
+            self.assertEqual(json.load(f)["image_cleanup"], "gc-cache")
+
+    def test_image_cleanup_gc_is_passed_through(self):
+        rc, out_dir, _live = self._run_main(["--warmup", "0", "--image-cleanup", "gc"], n=2)
+        self.assertEqual(rc, 0)
+        self.assertEqual(_ScriptedPipe.instances[-1].cleanup_calls, ["gc", "gc"])
+        with open(os.path.join(out_dir, "t2i_00.json"), encoding="utf-8") as f:
+            self.assertEqual(json.load(f)["image_cleanup"], "gc")
+
+    def test_unknown_image_cleanup_is_rejected(self):
+        d, path = self._manifest(1)
+        with self.assertRaises(SystemExit):
+            with contextlib.redirect_stderr(io.StringIO()):
+                t2i_main(["--manifest", path, "--out", os.path.join(d, "bench"),
+                          "--model-path", "/m", "--image-cleanup", "bogus"])
+
+    def test_postprocess_hook_does_not_eval_generated_image(self):
+        # to_image 返回 GeneratedImage（不是 mx 数组）→ 绝不能对它 mx.eval，否则整张图直接报错。
+        api, mx = _fake_api(mx_cls=_StrictMx)
+        with mock.patch("tools.bench_t2i._resolve_mflux_api", return_value=api):
+            pipe = t2i_MfluxPipe(object(), 8, 1024, 1024, 4, model_path="/m")
+            pipe.load()
+            image = pipe.generate("a cat", 1)
+        self.assertIsInstance(image, _FakeImage)
+        self.assertIsNotNone(pipe.last_metrics["postprocess_s"])
+        self.assertIn(("pe", "pm", "ne", "nm"), mx.evals)
+        self.assertIn(("decoded",), mx.evals)
+        self.assertTrue(all(not any(isinstance(a, _FakeImage) for a in e) for e in mx.evals))
+
+    def test_negative_warmup_is_treated_as_zero(self):
+        rc, out_dir, _live = self._run_main(["--warmup", "-1"], n=2)
+        self.assertEqual(rc, 0)
+        with open(os.path.join(out_dir, "run_summary.json"), encoding="utf-8") as f:
+            summary = json.load(f)
+        self.assertEqual(summary["warmup_runs"], 0)
+        self.assertIsNone(summary["first_image_ratio"])
+        self.assertFalse(os.path.isdir(os.path.join(out_dir, "warmup")))
+
+    def test_resolution_must_be_multiple_of_16(self):
+        # mflux 对非 16 倍数会静默向下取整 → 口径漂移，必须 fail fast。
+        d, path = self._manifest(1)
+        err = io.StringIO()
+        with mock.patch("tools.bench_t2i._import_mflux") as imp:
+            with contextlib.redirect_stderr(err):
+                rc = t2i_main(["--manifest", path, "--out", os.path.join(d, "bench"),
+                               "--model-path", "/m", "--resolution", "1000x1000"])
+        self.assertEqual(rc, 1)
+        self.assertIn("16", err.getvalue())
+        imp.assert_not_called()
+
+    def test_missing_hook_is_reported_and_field_stays_null(self):
+        class _NoDecode:
+            pass
+
+        api, _mx = _fake_api(vae_util=_NoDecode)
+        with mock.patch("tools.bench_t2i._resolve_mflux_api", return_value=api):
+            pipe = t2i_MfluxPipe(object(), 8, 1024, 1024, 4, model_path="/m")
+            pipe.load()
+            pipe.generate("a cat", 7)
+        self.assertIn("vae_decode", pipe.missing_hooks)
+        self.assertTrue(pipe.timing_source.startswith("partial:"))
+        self.assertIsNone(pipe.last_metrics["vae_decode_s"])
+        self.assertIsNotNone(pipe.last_metrics["text_encode_s"])
 
 
 class TestT2vFill(unittest.TestCase):

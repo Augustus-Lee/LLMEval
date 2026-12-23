@@ -596,6 +596,79 @@ class TestT2iHarness(unittest.TestCase):
         # 预热图 prompt 不得与计分题重叠（否则命中 prompt_cache）
         self.assertNotIn(_T2I_WARMUP_PROMPT, [r["prompt_text"] for r in rows])
 
+    # ---- 多张预热图 / prompt_cache 防护 ----------------------------------
+
+    def test_two_warmups_use_distinct_prompts(self):
+        """WARMUP=2 时两张预热图 prompt 必须不同（否则第 2 张命中 prompt_cache）。"""
+        rc, out_dir, _live = self._run_main(["--warmup", "2"], n=2)
+        self.assertEqual(rc, 0)
+        w1 = json.load(open(os.path.join(out_dir, "warmup", "warmup_01.json"), encoding="utf-8"))
+        w2 = json.load(open(os.path.join(out_dir, "warmup", "warmup_02.json"), encoding="utf-8"))
+        self.assertNotEqual(w1["prompt_text"], w2["prompt_text"])
+        # seed 仍逐张递增（口径不变）
+        self.assertEqual(w1["seed"], 1000)
+        self.assertEqual(w2["seed"], 1001)
+        # run_summary 记录实际用的两条 prompt
+        summary = json.load(open(os.path.join(out_dir, "run_summary.json"), encoding="utf-8"))
+        self.assertEqual(summary["warmup_runs"], 2)
+        self.assertEqual(len(summary["warmup_prompts"]), 2)
+        self.assertEqual(len(set(summary["warmup_prompts"])), 2)
+
+    def test_warmup_prompts_explicit_list(self):
+        """--warmup-prompts 显式传入时逐张按序使用。"""
+        a = "a red bicycle leaning on a brick wall"
+        b = "a wooden chair beside a window with rain"
+        rc, out_dir, _live = self._run_main(
+            ["--warmup", "2", "--warmup-prompts", f"{a},{b}"], n=2)
+        self.assertEqual(rc, 0)
+        w1 = json.load(open(os.path.join(out_dir, "warmup", "warmup_01.json"), encoding="utf-8"))
+        w2 = json.load(open(os.path.join(out_dir, "warmup", "warmup_02.json"), encoding="utf-8"))
+        self.assertEqual(w1["prompt_text"], a)
+        self.assertEqual(w2["prompt_text"], b)
+
+    def test_duplicate_warmup_prompts_rejected(self):
+        """重复预热 prompt → fail fast（不加载权重）。"""
+        same = "a red bicycle leaning on a brick wall"
+        rc, out_dir, _live = self._run_main(
+            ["--warmup", "2", "--warmup-prompts", f"{same},{same}"], n=2)
+        self.assertEqual(rc, 1)
+        self.assertFalse(os.path.isdir(os.path.join(out_dir, "warmup")))
+
+    def test_warmup_prompt_overlapping_manifest_rejected(self):
+        """预热 prompt 与计分题重叠 → fail fast（计分题会命中缓存）。"""
+        rc, out_dir, live = self._run_main([], n=2)
+        self.assertEqual(rc, 0)
+        rows = self._read_jsonl(live)
+        scored = rows[0]["prompt_text"]
+        rc2, out2, _live2 = self._run_main(["--warmup-prompts", scored], n=2)
+        self.assertEqual(rc2, 1)
+        self.assertFalse(os.path.isdir(os.path.join(out2, "warmup")))
+
+    def test_prompt_cache_hit_marks_text_encode_null(self):
+        """prompt_cache_hit=True → text_encode_s 置 null，不伪装成 0.00。"""
+        rc, out_dir, live = self._run_main(["--warmup", "0"], n=2)
+        self.assertEqual(rc, 0)
+        rows = self._read_jsonl(live)
+        # 假 pipe 无 cache 探测能力 → prompt_cache_hit 为 None，text_encode_s 保持原值
+        self.assertIsNone(rows[0]["prompt_cache_hit"])
+        self.assertIsNotNone(rows[0]["text_encode_s"])
+
+    def test_probe_prompt_cache_hit_key_format(self):
+        """探测函数按 mflux 的 f"{prompt}|NEG|{negative}" 键格式判断。"""
+        from tools.bench_t2i import _probe_prompt_cache_hit
+        cache = {"a bench|NEG| ": object()}
+        self.assertTrue(_probe_prompt_cache_hit(
+            (), {"prompt": "a bench", "negative_prompt": " ", "prompt_cache": cache}))
+        # 空 negative 会被 mflux 规整成单个空格
+        self.assertTrue(_probe_prompt_cache_hit(
+            (), {"prompt": "a bench", "negative_prompt": "", "prompt_cache": cache}))
+        self.assertFalse(_probe_prompt_cache_hit(
+            (), {"prompt": "a cow", "negative_prompt": " ", "prompt_cache": cache}))
+        # 探测不出（缺 cache / 非 dict）→ None，不臆断
+        self.assertIsNone(_probe_prompt_cache_hit((), {"prompt": "a bench"}))
+        self.assertIsNone(_probe_prompt_cache_hit(
+            (), {"prompt": "a bench", "prompt_cache": None}))
+
     def test_first_image_ratio_null_without_warmup(self):
         rc, out_dir, _live = self._run_main(["--warmup", "0"], n=2)
         self.assertEqual(rc, 0)

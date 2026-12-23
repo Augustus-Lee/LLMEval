@@ -79,6 +79,10 @@ SCHEDULER="${SCHEDULER:-linear}"
 NEGATIVE_PROMPT="${NEGATIVE_PROMPT:- }"     # 官方口径：单个空格
 BATCH="${BATCH:-1}"
 WARMUP="${WARMUP:-1}"                      # 每档进程内预热图张数（不计入统计）
+# 多张预热图各自的 prompt（逗号分隔，逐张轮换）。WARMUP>1 时必须互不相同：
+# mflux prompt_cache 键 = f"{prompt}|NEG|{negative}"（seed 不参与），重复 prompt 会让
+# 第 2 张起直接命中缓存、text_encode_s 变 0.00。留空则由 bench 用内置备用池补。
+WARMUP_PROMPTS="${WARMUP_PROMPTS:-}"
 WARM_FIRST_STEP_RATIO="${WARM_FIRST_STEP_RATIO:-1.5}"
 WARM_FIRST_IMAGE_RATIO="${WARM_FIRST_IMAGE_RATIO:-1.5}"
 EXPECT_N="${EXPECT_N:-6}"                  # 清单题数（预热图不计入）
@@ -198,6 +202,7 @@ log "[sweep] out=$OUT start=$(date +%H:%M:%S) mode=题数驱动 sweep_mode=$SWEE
 log "[sweep] repo=$REPO"
 log "[sweep] py=$PY"
 log "[sweep] manifest=$MANIFEST"
+log "[sweep] warmup=$WARMUP warmup_prompts=${WARMUP_PROMPTS:-<内置备用池>}"
 log "[sweep] model_path=$MODEL_PATH repo=$MODEL_REPO revision=${MODEL_REVISION:-<未指定>}"
 log "[sweep] calibration=$CALIBRATION_FILE"
 log "[sweep] artifact_root=$MD"
@@ -258,7 +263,8 @@ preflight() {
     "$PY" tools/bench_t2i.py --manifest "$MANIFEST" --model-path "$MODEL_PATH" \
       --quant "$QUANT" --resolution "$RESOLUTION" --steps "$STEPS" --guidance "$GUIDANCE" \
       --scheduler "$SCHEDULER" --negative-prompt "$NEGATIVE_PROMPT" --batch-size "$BATCH" \
-      --warmup "$WARMUP" --out "$OUT/_preflight" --dry-run \
+      --warmup "$WARMUP" ${WARMUP_PROMPTS:+--warmup-prompts "$WARMUP_PROMPTS"} \
+      --out "$OUT/_preflight" --dry-run \
       || { echo "[preflight] ERROR: bench dry-run 未通过（见上）" >&2; fail=1; }
   fi
   return $fail
@@ -287,6 +293,9 @@ run_bench() {
   local out_dir="$1" counters="$2" log_file="$3"
   local extra=""
   [ -n "$MODEL_REVISION" ] && extra="$extra --model-revision $MODEL_REVISION"
+  # WARMUP_PROMPTS 含空格，必须整体引号传递；留空则不传（bench 用内置池）
+  local warmup_prompts_arg=""
+  [ -n "$WARMUP_PROMPTS" ] && warmup_prompts_arg="--warmup-prompts $WARMUP_PROMPTS"
   "$PY" tools/bench_t2i.py \
     --manifest "$MANIFEST" \
     --model-path "$MODEL_PATH" \
@@ -300,6 +309,7 @@ run_bench() {
     --negative-prompt "$NEGATIVE_PROMPT" \
     --batch-size "$BATCH" \
     --warmup "$WARMUP" \
+    $warmup_prompts_arg \
     --warm-first-step-ratio "$WARM_FIRST_STEP_RATIO" \
     --warm-first-image-ratio "$WARM_FIRST_IMAGE_RATIO" \
     --out "$out_dir" \

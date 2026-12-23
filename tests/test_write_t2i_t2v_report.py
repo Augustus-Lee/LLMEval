@@ -173,19 +173,64 @@ class ExtraChartsTest(unittest.TestCase):
                 unit("gpu_20", 2650.0, 11.5, 135.0, 131.0),
                 unit("bandwidth_20", 2580.0, 13.0, 133.0, 127.0)]
 
-    def test_four_extra_charts_present(self):
+    def test_five_extra_charts_with_prefill_total_as_primary(self):
+        """prefill_total_s 为主图；text_encode_s / first_step_s 降级为〔组成项〕拆分图。"""
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             out = root / "report.html"
             build_html(self._units(root), "t2v", "t2v_20261215_000007", out)
             html = out.read_text(encoding="utf-8")
-            for key in ("text_encode_s vs 档位", "first_step_s vs 档位",
-                        "denoise_step_s vs 档位", "video_sec_per_hour vs 档位"):
+            # 主图：prefill_total_s 必须在，且不带〔组成项〕标记
+            self.assertIn("prefill_total_s vs 档位", html)
+            self.assertNotIn("〔组成项〕预填充总耗时", html)
+            # 组成项图保留，但标题必须带〔组成项〕+ 勿单独解读趋势的提示
+            for key in ("〔组成项〕文本编码耗时 text_encode_s", "〔组成项〕首步耗时 first_step_s"):
                 self.assertIn(key, html)
-            # 端到端 1 张 + 其它 4 张
-            self.assertEqual(html.count('<svg class="chart-svg"'), 5)
+            self.assertIn("勿单独解读趋势", html)
+            self.assertIn("denoise_step_s vs 档位", html)
+            self.assertIn("video_sec_per_hour vs 档位", html)
+            # 端到端 1 张 + 其它 5 张（prefill_total / denoise / video / 2 张组成项）
+            self.assertEqual(html.count('<svg class="chart-svg"'), 6)
             self.assertIn("四、其它关键指标 vs 档位", html)
             self.assertIn("视频秒/小时", html)
+
+    def test_prefill_total_is_per_row_sum_not_sum_of_means(self):
+        """prefill_total_s 必须逐张相加再取均值，不能用两个均值相加。"""
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            d = root / "baseline_0"
+            # 张 A：te=10 fs=100（和 110）；张 B：te=30 fs=200（和 230）
+            # 逐张求和后平均 = 170；两个均值相加 = (10+30)/2 + (100+200)/2 = 170（巧合相等）
+            # 再加一张只有 te 的记录，使两种算法分叉：
+            #   逐张求和（仅齐全的两张）= (110+230)/2 = 170
+            #   均值相加（含缺 fs 的第三张）= 20 + 150 = 170 → 仍巧合，故用 te 缺失的组合验证
+            rows = [
+                {"task": "t2i", "end_to_end_s": 300.0, "error": None,
+                 "text_encode_s": 10.0, "first_step_s": 100.0, "denoise_step_s": 5.0},
+                {"task": "t2i", "end_to_end_s": 300.0, "error": None,
+                 "text_encode_s": 30.0, "first_step_s": 200.0, "denoise_step_s": 5.0},
+                # 缺 first_step_s：不计入 prefill_total，避免与前两张错误配对
+                {"task": "t2i", "end_to_end_s": 300.0, "error": None,
+                 "text_encode_s": 999.0, "denoise_step_s": 5.0},
+            ]
+            _write_jsonl(d / "workload.jsonl", rows)
+            u = collect_unit(d, {})
+            # 只用齐全的两张：(10+100 + 30+200) / 2 = 170
+            self.assertAlmostEqual(u["segments"]["prefill_total_s"], 170.0, places=6)
+            # 组成项均值仍按各自可用记录算（te 含第三张）
+            self.assertAlmostEqual(u["segments"]["text_encode_s"], (10.0 + 30.0 + 999.0) / 3, places=6)
+            self.assertAlmostEqual(u["segments"]["first_step_s"], 150.0, places=6)
+
+    def test_prefill_total_none_when_components_missing(self):
+        """两个组成项都缺时 prefill_total_s 为 None，不补 0。"""
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            d = root / "baseline_0"
+            _write_jsonl(d / "workload.jsonl", [
+                {"task": "t2i", "end_to_end_s": 300.0, "error": None, "denoise_step_s": 5.0},
+            ])
+            u = collect_unit(d, {})
+            self.assertIsNone(u["segments"]["prefill_total_s"])
 
     def test_video_sec_per_hour_value(self):
         with tempfile.TemporaryDirectory() as td:
@@ -509,23 +554,62 @@ class MechanismNotesTest(unittest.TestCase):
                             html.index("跨阶段影响（Apple Silicon 统一内存）："))
 
     def test_sensitivity_ranking_and_reason(self):
-        """三指标敏感度：按数据排出各资源最敏感指标，并给出对应原因。"""
+        """敏感度：prefill_total_s 为主判据，两个组成项标〔组成〕，原因按主判据给。"""
         with tempfile.TemporaryDirectory() as td:
             root = self._root(td)
             out = Path(td) / "report.html"
             build_html(self._units(root), "t2v", "t2v_20261216_220018", out)
             html = out.read_text(encoding="utf-8")
             self.assertIn("指标（相对 baseline）", html)
-            self.assertIn("text_encode_s</code>（文本编码）", html)
-            self.assertIn("first_step_s</code>（首步）", html)
+            # 主判据 + 两个组成项 + 去噪
+            self.assertIn("prefill_total_s</code>（预填充总量（主判据））", html)
+            self.assertIn("text_encode_s</code>（〔组成〕文本编码）", html)
+            self.assertIn("first_step_s</code>（〔组成〕首步）", html)
             self.assertIn("denoise_step_s</code>（去噪单步）", html)
-            # 合成数据里带宽档 text_encode_s 增幅最大 → 走「跨阶段影响」原因
+            # 合成数据：baseline te=11 fs=121 → prefill=132；denoise=118
+            #   cpu_20  te=11.1 fs=127.5 → prefill=138.6 (+5.0%)；denoise 124.5 (+5.5%)
+            #   gpu_20  te=11.4 fs=134.3 → prefill=145.7 (+10.4%)；denoise 131.3 (+11.3%)
+            #   bw_20   te=12.8 fs=129.2 → prefill=142.0 (+7.6%)；denoise 126.2 (+6.9%)
+            # 主判据之间比较 → 三档最敏感的都是 denoise_step_s（GPU 侧原因）
             self.assertIn("带宽 20%：", html)
-            self.assertIn("最敏感的是 <code>text_encode_s</code>", html)
-            self.assertIn("与 GPU 侧去噪争用同一内存通道", html)
-            # CPU / GPU 档在该合成数据里 denoise_step_s 增幅最大 → GPU 侧原因
+            self.assertIn("最敏感的是 <code>denoise_step_s</code>", html)
             self.assertIn("首步与去噪在 GPU 上执行", html)
-            self.assertIn("三个指标随档位升高均单调上升。", html)
+            # 组成项不参与「最敏感」排名，只在括号里列出
+            self.assertIn("主判据", html)
+            self.assertIn("仅供拆解，不参与排名", html)
+            # 单调性判定只看主判据（prefill_total + denoise），组成项不参与
+            self.assertIn("随档位升高均单调上升。", html)
+
+    def test_prefill_total_reason_when_it_is_most_sensitive(self):
+        """prefill_total_s 成为最敏感指标时，原因走跨阶段口径。"""
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td) / "stress_sweep_t2v_prefill"
+            # 构造：denoise 几乎不变，prefill（te+fs）大幅上升 → prefill_total 最敏感
+            for name, te, fs, step in (("baseline_0", 10.0, 100.0, 120.0),
+                                       ("cpu_20", 30.0, 300.0, 120.5),
+                                       ("gpu_20", 31.0, 305.0, 121.0),
+                                       ("bandwidth_20", 33.0, 320.0, 120.8)):
+                d = root / name
+                _write_jsonl(d / "workload.jsonl", [{
+                    "task": "t2v", "end_to_end_s": 2000.0, "load_s": 1.5, "error": None,
+                    "is_warm": True, "timing_source": "ws_events",
+                    "text_encode_s": te, "first_step_s": fs,
+                    "denoise_step_s": step, "denoise_total_s": step * 20,
+                    "num_frames": 33, "fps": 16,
+                }])
+            out = Path(td) / "report.html"
+            build_html([collect_unit(root / n, {}) for n in
+                        ("baseline_0", "cpu_20", "gpu_20", "bandwidth_20")],
+                       "t2v", "t2v_prefill_top", out)
+            html = out.read_text(encoding="utf-8")
+            # 三档主判据里 prefill_total_s 都远超 denoise_step_s
+            self.assertIn("最敏感的是 <code>prefill_total_s</code>", html)
+            # 带宽档走跨阶段口径
+            self.assertIn("与 stressor 争用同一内存通道", html)
+            # CPU / GPU 档走预填充跨 CPU+GPU 两阶段口径
+            self.assertIn("受资源争用与内存换页共同影响", html)
+            # 关键：组成项 text_encode_s 增幅更大，但不得抢走「最敏感」结论
+            self.assertNotIn("最敏感的是 <code>text_encode_s</code>", html)
 
     def test_no_theoretical_bandwidth_keeps_cell_simple(self):
         with tempfile.TemporaryDirectory() as td:
@@ -774,7 +858,12 @@ class T2iReportTest(unittest.TestCase):
             html = (out_dir / "report.html").read_text(encoding="utf-8")
             self.assertIn("复测单元", html)
 
-    def test_t2i_html_has_new_sections_and_pixel_consistency(self):
+    def test_t2i_html_omits_mem_observe_and_pixel_consistency(self):
+        """内存观测（只记录、不拦截）与画面一致性（pixel_sha256 跨档）两节已从报告移除。
+
+        数据层仍保留 mem_metrics / pixel_sha256（collect_unit 照常读取），只是不再渲染成章节；
+        生图专属指标表（含 SSIM / PSNR 列）不受影响。
+        """
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             base = self._unit(root, "baseline_0", [
@@ -792,12 +881,18 @@ class T2iReportTest(unittest.TestCase):
             out = root / "report.html"
             build_html([base, cpu], "t2i", "t2i_20261221_000000", out, root=root)
             html = out.read_text(encoding="utf-8")
-            for key in ("生图专属指标", "内存观测", "画面一致性"):
-                self.assertIn(key, html)
+            # 生图专属指标表照常出
+            self.assertIn("生图专属指标", html)
             self.assertIn("baseline_0", html)
             self.assertIn("cpu_20", html)
-            self.assertIn("px-b-changed"[:12], html)     # 不一致的像素指纹会列出
-            # 只加表格，不加图：新增章节里不得出现 SVG（原有图表数量不受影响）
+            # 两节已删除：标题与像素指纹都不再出现在 HTML
+            self.assertNotIn("内存观测", html)
+            self.assertNotIn("画面一致性", html)
+            self.assertNotIn("px-b-changed"[:12], html)
+            # 数据层不受影响：mem_metrics / pixel_sha256 仍被 collect_unit 读出
+            self.assertEqual(base["mem_metrics"]["flags"], ["gate_unmet"])
+            self.assertEqual(set(base["t2i"]["pixel_sha256"]), {"a", "b"})
+            # 只加表格，不加图：生图章节里不得出现 SVG（原有图表数量不受影响）
             t2i_block = html[html.index("生图专属指标"):].split("七、结论与注意事项")[0]
             self.assertNotIn("<svg", t2i_block)
             self.assertGreaterEqual(html.count('<svg class="chart-svg"'), 1)
@@ -810,7 +905,7 @@ class T2iReportTest(unittest.TestCase):
             build_html([base], "t2i", "t2i_20261221_000000", out, root=root)
             html = out.read_text(encoding="utf-8")
             self.assertIn("生图专属指标", html)          # 生图表照常出
-            self.assertNotIn("内存观测", html)           # 没有 mem_metrics.json → 不出该表
+            self.assertNotIn("内存观测", html)           # 该节已整体移除
 
 if __name__ == "__main__":
     unittest.main()

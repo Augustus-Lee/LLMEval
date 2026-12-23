@@ -17,8 +17,12 @@
   - 热启动校验：is_warm（load_s ≤ --warm-load-threshold 为热态），报告按档统计 热/冷/未知。
   - 资源峰值取 monitor/metrics.jsonl 的极值（内存峰值、available 最低、swap 峰值与增量、compressor 峰值）。
   - 预热条落在 <root>/prewarm/，不是 <dim>_<tier>/ 单元，天然不计入报告。
-  - 图表：端到端耗时 + 其它关键指标（text_encode_s / first_step_s / denoise_step_s /
-    video_sec_per_hour）各一张「vs 档位」折线图，口径与端到端图一致（三条折线 + 0% baseline 点）；
+  - prefill 侧主判据 = prefill_total_s（逐张 text_encode_s + first_step_s 后取均值）。
+    两个组成项的计时分界点是 mflux call_before_loop 回调，MLX 惰性求值 + mmap 换入使
+    同一笔开销落在哪个区间随机 → 实测两者 Pearson r ≈ −0.83，单独解读会得出错误趋势，
+    故报告中降级为「〔组成〕」列与拆分图。
+  - 图表：端到端耗时 + 其它关键指标（prefill_total_s / denoise_step_s /
+    video_sec_per_hour 主图；text_encode_s / first_step_s 作为组成项拆分图）各一张「vs 档位」折线图，口径与端到端图一致（三条折线 + 0% baseline 点）；
     指标全为 N/A 时不出图（不补 0）。
   - ``--exclude <单元目录名>``（可重复或逗号分隔）：把指定档位单元（如内存换页严重的
     bandwidth_80）整体排除出 HTML 与 metrics；原始 sweep 数据不动，缺档位的折线断点不补 0。
@@ -228,6 +232,12 @@ def _segment_means(ok_rows: List[Dict[str, Any]]) -> Dict[str, Optional[float]]:
     for k in _SEG_FIELDS:
         vals = [float(r[k]) for r in ok_rows if _finite(r.get(k))]
         out[k] = _mean(vals) if vals else None
+    # prefill 总量 = 逐张 (text_encode_s + first_step_s) 后再取均值。
+    # 必须逐张相加再平均，不能用两个均值相加（缺字段时会被错误配对）。
+    # 只对两条都齐全的记录求和，缺任一则不计入 → 全缺时为 None，不补 0。
+    pf = [float(r["text_encode_s"]) + float(r["first_step_s"])
+          for r in ok_rows if _finite(r.get("text_encode_s")) and _finite(r.get("first_step_s"))]
+    out["prefill_total_s"] = _mean(pf) if pf else None
     return out
 
 
@@ -920,68 +930,6 @@ def _t2i_metrics_table_html(units: List[Dict[str, Any]]) -> str:
             "</section>\n")
 
 
-def _mem_observe_table_html(units: List[Dict[str, Any]]) -> str:
-    """内存观测表（只记录、不拦截）；没有任何 mem_metrics.json 时不出表，老数据不受影响。"""
-    if not any(u.get("mem_metrics") for u in units):
-        return ""
-    head = ("<tr><th>单元</th><th>档前门槛 met</th><th>available (GiB)</th><th>wired (GiB)</th>"
-            "<th>Δswapins (页)</th><th>excess 均值 (s)</th><th>excess 最大 (s)</th>"
-            "<th>低水位观测</th><th>flags</th></tr>")
-    rows = []
-    for u in _sorted_units(units):
-        mm = u.get("mem_metrics") or {}
-        gate = mm.get("gate") or {}
-        met = gate.get("met")
-        met_txt = "是" if met is True else ("否" if met is False else "N/A")
-        wd = mm.get("watchdog_low_mem_observed")
-        wd_txt = "是" if wd is True else ("否" if wd is False else "N/A")
-        flags = mm.get("flags") or []
-        flags_txt = ", ".join(str(x) for x in flags) if flags else "—"
-        rows.append(
-            f"<tr><td>{_esc(u['name'])}</td><td>{met_txt}</td>"
-            f"<td>{_esc(gate.get('avail_gib', 'N/A'))}</td><td>{_esc(gate.get('wired_gib', 'N/A'))}</td>"
-            f"<td>{_esc(mm.get('swapin_pages', 'N/A'))}</td>"
-            f"<td>{_esc(mm.get('excess_mean_s', 'N/A'))}</td><td>{_esc(mm.get('excess_max_s', 'N/A'))}</td>"
-            f"<td>{wd_txt}</td><td>{_esc(flags_txt)}</td></tr>")
-    return ("<section>\n<h2>内存观测（只记录、不拦截）</h2>\n"
-            "<p class=\"muted\">来自 sweep 写入的 <code>&lt;unit&gt;/mem_metrics.json</code>：档前门槛采样、档内低水位观测、"
-            "档后 Δswapins 与 excess 全部<b>只记录</b> —— 不跳档、不杀 bench、不保留 contaminated_ 现场、不重跑、不跳过任何档位。</p>\n"
-            f"<div class=\"table-wrap\"><table>{head}{''.join(rows)}</table></div>\n</section>\n")
-
-
-def _pixel_consistency_html(units: List[Dict[str, Any]]) -> str:
-    """跨档画面一致性（一级判据 = pixel_sha256）。没有 baseline 或没有像素指纹时不出表。"""
-    base = next((u for u in units if u["resource"] == "baseline"), None)
-    base_map = ((base or {}).get("t2i") or {}).get("pixel_sha256") or {}
-    if not base_map:
-        return ""
-    rows = []
-    for pid in sorted(base_map):
-        same: List[str] = []
-        diff: List[str] = []
-        for u in _sorted_units(units):
-            m = (u.get("t2i") or {}).get("pixel_sha256") or {}
-            if pid not in m:
-                continue
-            if m[pid] == base_map[pid]:
-                same.append(u["name"])
-            else:
-                diff.append(f"{u['name']}({m[pid][:12]})")
-        total = len(same) + len(diff)
-        rows.append(
-            f"<tr><td>{_esc(pid)}</td><td><code>{_esc(base_map[pid][:12])}</code></td>"
-            f"<td>{len(same)}/{total}</td>"
-            f"<td>{_esc('、'.join(diff)) if diff else '—'}</td></tr>")
-    return ("<section>\n<h2>画面一致性（pixel_sha256 跨档）</h2>\n"
-            "<p class=\"muted\">一级判据：同 <code>prompt_id</code> 跨档比较像素指纹（PIL <code>tobytes()</code> 的 sha256）。"
-            "全一致 → 竞争不改变画面，质量线只需在 baseline 评一次；不一致再看二级判据 SSIM / PSNR（见「生图专属指标」表）。</p>\n"
-            "<div class=\"table-wrap\"><table><tr><th>prompt_id</th><th>baseline 指纹</th>"
-            f"<th>一致档数</th><th>不一致单元（指纹）</th></tr>{''.join(rows)}</table></div>\n"
-            "<div class=\"callout info\"><b>口径：</b>必须关闭 EXIF/元数据嵌入（<code>ImageUtil.embed_metadata_enabled=False</code>），"
-            "否则同像素文件的 sha256 也会不同；<code>output_sha256</code> 只是文件字节指纹，<b>不得</b>当画质判据。</div>\n"
-            "</section>\n")
-
-
 def _recheck_table_html(recheck_units: Optional[List[Dict[str, Any]]]) -> str:
     """复测单元（*_recheck）：不进主序列与折线，仅供漂移对照。"""
     if not recheck_units:
@@ -1059,14 +1007,17 @@ def build_html(units: List[Dict[str, Any]], task: str, run_id: str, out_html: Pa
 
     # 其它关键指标：与端到端图同口径（横轴档位、三条折线、0% = baseline）
     extra_specs = [
-        ("文本编码耗时 text_encode_s vs 档位（CPU / GPU / 带宽，0% = 无压测对照）",
-         lambda u: u["segments"].get("text_encode_s"), "text_encode_s (s)", lambda v: f"{v:.2f} s"),
-        ("首步耗时 first_step_s vs 档位（CPU / GPU / 带宽，0% = 无压测对照）",
-         lambda u: u["segments"].get("first_step_s"), "first_step_s (s)", lambda v: f"{v:.2f} s"),
+        ("预填充总耗时 prefill_total_s vs 档位（CPU / GPU / 带宽，0% = 无压测对照）",
+         lambda u: u["segments"].get("prefill_total_s"), "prefill_total_s (s)", lambda v: f"{v:.2f} s"),
         ("去噪单步均值 denoise_step_s vs 档位（CPU / GPU / 带宽，0% = 无压测对照）",
          lambda u: u["segments"].get("denoise_step_s"), "denoise_step_s (s)", lambda v: f"{v:.2f} s"),
         ("视频产出率 video_sec_per_hour vs 档位（CPU / GPU / 带宽，0% = 无压测对照）",
          lambda u: u.get("video_sec_per_hour"), "video_sec_per_hour (秒视频/小时)", lambda v: f"{v:.3f} s/h"),
+        # —— 以下为 prefill_total_s 的组成项，仅供拆解参考，不作趋势判据 ——
+        ("〔组成项〕文本编码耗时 text_encode_s vs 档位（prefill 拆分，勿单独解读趋势）",
+         lambda u: u["segments"].get("text_encode_s"), "text_encode_s (s)", lambda v: f"{v:.2f} s"),
+        ("〔组成项〕首步耗时 first_step_s vs 档位（prefill 拆分，勿单独解读趋势）",
+         lambda u: u["segments"].get("first_step_s"), "first_step_s (s)", lambda v: f"{v:.2f} s"),
     ]
     extra_charts = []
     for title, getter, y_label, fmt in extra_specs:
@@ -1154,7 +1105,9 @@ def build_html(units: List[Dict[str, Any]], task: str, run_id: str, out_html: Pa
             f"<td>{_esc(achieved)}</td></tr>"
         )
 
-    seg_head = ("<tr><th>单元</th><th>load_s</th><th>text_encode_s</th><th>first_step_s</th>"
+    seg_head = ("<tr><th>单元</th><th>load_s</th>"
+                "<th>prefill 总量 (s)</th>"
+                "<th>〔组成〕text_encode_s</th><th>〔组成〕first_step_s</th>"
                 "<th>denoise 均值 (s)</th><th>首步/稳态</th>"
                 "<th>高噪 step p50/p95 (s)</th><th>低噪 step p50/p95 (s)</th>"
                 "<th>专家切换 (s)</th><th>VAE 解码 (s)</th><th>编码落盘 (s)</th>"
@@ -1166,7 +1119,9 @@ def build_html(units: List[Dict[str, Any]], task: str, run_id: str, out_html: Pa
         warm_txt = f"热 {w['n_warm']} / 冷 {w['n_cold']} / 未知 {w['n_unknown']}"
         src = ", ".join(w["timing_sources"]) if w["timing_sources"] else "—"
         seg_rows.append(
-            f"<tr><td>{u['name']}</td><td>{_f(sg['load_s'])}</td><td>{_f(sg['text_encode_s'])}</td>"
+            f"<tr><td>{u['name']}</td><td>{_f(sg['load_s'])}</td>"
+            f"<td><b>{_f(sg.get('prefill_total_s'))}</b></td>"
+            f"<td>{_f(sg['text_encode_s'])}</td>"
             f"<td>{_f(sg['first_step_s'])}</td><td>{_f(sg['denoise_step_s'])}</td>"
             f"<td>{_f(sg['first_step_ratio'])}</td>"
             f"<td>{_f(sg['denoise_high_step_p50_s'])} / {_f(sg['denoise_high_step_p95_s'])}</td>"
@@ -1337,10 +1292,17 @@ def build_html(units: List[Dict[str, Any]], task: str, run_id: str, out_html: Pa
         "对于 Apple Silicon 统一内存架构，CPU 和 GPU 的内存访问竞争具有跨计算阶段的影响。</b>")
     enc_concl_note = _callout("info", "文本编码在 CPU 上执行：", enc_txt)
 
-    sens_metrics = (("text_encode_s", "文本编码"), ("first_step_s", "首步"),
+    sens_metrics = (("prefill_total_s", "预填充总量（主判据）"),
+                    ("text_encode_s", "〔组成〕文本编码"),
+                    ("first_step_s", "〔组成〕首步"),
                     ("denoise_step_s", "去噪单步"))
 
     def _sens_reason(top_key: str, res: str) -> str:
+        if top_key == "prefill_total_s":
+            if res == "bandwidth":
+                return ("预填充 = 文本编码（CPU）+ 首步（GPU），两者都要流式读取权重，"
+                        "与 stressor 争用同一内存通道 → 跨阶段影响")
+            return "预填充跨 CPU（编码）与 GPU（首步）两个阶段，受资源争用与内存换页共同影响"
         if top_key == "text_encode_s":
             if res == "bandwidth":
                 return ("统一内存架构下，CPU 侧文本编码要流式读取文本编码器权重，"
@@ -1376,7 +1338,7 @@ def build_html(units: List[Dict[str, Any]], task: str, run_id: str, out_html: Pa
             mono = True
             for r in ("cpu", "gpu", "bandwidth"):
                 us = sorted(by_res[r], key=lambda u: u["tier"])
-                for key, _label in sens_metrics:
+                for key, _label in (("prefill_total_s", ""), ("denoise_step_s", "")):
                     b = base_unit["segments"].get(key)
                     if not _finite(b) or float(b) == 0:
                         continue
@@ -1384,13 +1346,23 @@ def build_html(units: List[Dict[str, Any]], task: str, run_id: str, out_html: Pa
                            for u in us if _finite(u["segments"].get(key))]
                     if any(x > y + 1e-9 for x, y in zip(seq, seq[1:])):
                         mono = False
+            # 「最敏感」只在主判据之间排名（prefill_total_s / denoise_step_s）；
+            # 组成项（text_encode_s / first_step_s）不参与排名 —— 它们与 prefill_total_s
+            # 共线且分界点随机漂移，参与排名会随机压过主判据。
+            _PRIMARY_KEYS = ("prefill_total_s", "denoise_step_s")
             lines = []
             for r, tier, rels in cols:
                 ranked = sorted(rels.items(), key=lambda kv: kv[1], reverse=True)
-                top_key, top_v = ranked[0]
-                rank_txt = " &gt; ".join(f"{k} {v:+.1f}%" for k, v in ranked)
-                lines.append(f"{RESOURCE_LABEL[r]} {tier:g}%：{rank_txt} → 最敏感的是 "
-                             f"<code>{top_key}</code>（{top_v:+.1f}%），原因：{_sens_reason(top_key, r)}")
+                prim = [(k, v) for k, v in ranked if k in _PRIMARY_KEYS]
+                comp = [(k, v) for k, v in ranked if k not in _PRIMARY_KEYS]
+                top_key, top_v = prim[0] if prim else ranked[0]
+                prim_txt = " &gt; ".join(f"{k} {v:+.1f}%" for k, v in prim)
+                comp_txt = "、".join(f"{k} {v:+.1f}%" for k, v in comp)
+                line = (f"{RESOURCE_LABEL[r]} {tier:g}%：主判据 {prim_txt} → 最敏感的是 "
+                        f"<code>{top_key}</code>（{top_v:+.1f}%），原因：{_sens_reason(top_key, r)}")
+                if comp_txt:
+                    line += f"（组成项 {comp_txt}，仅供拆解，不参与排名）"
+                lines.append(line)
             tail = "；".join(lines) + "。"
             if mono:
                 tail += "三个指标随档位升高均单调上升。"
@@ -1398,8 +1370,7 @@ def build_html(units: List[Dict[str, Any]], task: str, run_id: str, out_html: Pa
 
     t2i_html = ""
     if task == "t2i":
-        t2i_html = (_t2i_metrics_table_html(units) + _mem_observe_table_html(units)
-                    + _pixel_consistency_html(units))
+        t2i_html = _t2i_metrics_table_html(units)
     recheck_html = _recheck_table_html(recheck_units)
 
     if task == "t2i":
@@ -1409,13 +1380,27 @@ def build_html(units: List[Dict[str, Any]], task: str, run_id: str, out_html: Pa
                      '分段计时来自 mflux callbacks + 3 个包装 hook（<code>timing_source=mflux_callbacks</code>），'
                      '取不到时显示 N/A，不补 0。预热图落在 <code>&lt;unit&gt;/bench/warmup/</code>，不计入任何档位；'
                      'mflux 每档新进程 → 每档必然冷启动。</div>')
-        metric_note = ('<div class="callout info"><b>口径：</b><code>text_encode_s</code> = Qwen2.5-VL 文本编码耗时'
-                       '（正 + 负两条 prompt，显式 <code>mx.eval</code> 后停表）；<code>first_step_s</code> = 去噪第 1 步耗时'
-                       '（含首步换入/编译）；<code>denoise_step_s</code> = 全部去噪步的均值（steps 步）；'
-                       '张/小时与 MP/小时见「生图专属指标」表。</div>')
+        metric_note = ('<div class="callout info"><b>口径：</b>'
+                       '<b><code>prefill_total_s</code> = 逐张 <code>text_encode_s + first_step_s</code> 后取档内均值'
+                       '（对应文本线的 prefill 侧，<b>本报告的主判据</b>）</b>；'
+                       '<code>text_encode_s</code> = Qwen2.5-VL 文本编码耗时（正 + 负两条 prompt，'
+                       '显式 <code>mx.eval</code> 后停表）；<code>first_step_s</code> = 去噪第 1 步耗时'
+                       '（含首步换入/编译）；<code>denoise_step_s</code> = 全部去噪步的均值（steps 步，'
+                       '对应 decode 侧）；张/小时与 MP/小时见「生图专属指标」表。</div>'
+                       '<div class="callout warn"><b>⚠ 为什么 <code>text_encode_s</code> / '
+                       '<code>first_step_s</code> 只能当组成项看：</b>'
+                       '两者的计时分界点是 mflux 的 <code>call_before_loop</code> 回调时间戳，'
+                       '而 MLX 惰性求值 + safetensors mmap 的权重换入 / kernel 编译代价在被实际触及时才发生 —— '
+                       '<b>同一笔开销落在哪个区间是随机的</b>。实测 13 档 × 6 题逐张两者 Pearson '
+                       '<b>r = −0.83</b>（强负相关）：单指标在档内可差 5–16 倍，'
+                       '而两者之和只差 1.06–1.42 倍。因此<b>单独读任一组成项都会得出错误趋势</b>'
+                       '（例如某档 <code>text_encode_s</code> 升高而 <code>first_step_s</code> 下降，'
+                       '实际 prefill 总量并未变化），必须以 <code>prefill_total_s</code> 为准。</div>')
         seg_note = ('<p class="muted">分段与逐步耗时来自 mflux callbacks（<code>call_before_loop / call_in_loop / '
                     'call_after_loop</code>，in-loop 先 <code>mx.eval</code> 再取时间戳）与 3 个包装 hook；'
-                    '<code>first_step_s</code> 对应文本线的 prefill 侧，<code>denoise_step_p50/p95</code> 对应 decode 侧。</p>')
+                    '<b><code>prefill_total_s</code> 对应文本线的 prefill 侧（主判据）</b>，'
+                    '<code>denoise_step_p50/p95</code> 对应 decode 侧。'
+                    '表中「〔组成〕」两列仅供拆解参考，<b>不得单独用于趋势判断</b>（分界点漂移见上方口径说明）。</p>')
         warm_note = (f'<div class="callout {"warn" if (n_cold_total or n_unknown_total) else "info"}">'
                      '<b>热启动校验（双判据）：</b>mflux 每档新进程 → 必然冷启动，预热图吸收一次性代价后，'
                      '同时看逐张 <code>first_step_s / denoise_step_p50_s ≤ --warm-first-step-ratio</code>（首步/稳态列）'

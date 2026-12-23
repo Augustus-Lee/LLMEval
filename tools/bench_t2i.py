@@ -38,6 +38,12 @@ import time
 _QUANT_MAP = {"4bit": 4, "8bit": 8, "none": None}
 _BYTES_PER_GIB = 1024 ** 3
 _DEFAULT_WARMUP_PROMPT = "a photo of a red apple on a wooden table"
+# 第二张预热图 prompt：必须与第一张不同 —— mflux 的 prompt_cache 键是
+# f"{prompt}|NEG|{negative_prompt}"（seed 不参与），两张预热图 prompt 相同会让第 2 张
+# 直接命中缓存、text_encode_s 变成 0.00（实测 WARMUP=2 踩到）。长度取 100–200 字符，
+# 接近 CVTG 档口径；且不得与 t2i_fixed6_v2.jsonl 的 6 题重叠。
+_DEFAULT_WARMUP_PROMPT_2 = ("a cozy library corner with a tall wooden bookshelf, a green reading lamp "
+                            "on a small desk, and a cup of tea beside an open notebook")
 
 # 每个 (类, 方法) 只记一次「原始函数」：之后每次 load 都从原始函数重新包一层，
 # 闭包绑定当前 pipe 的收集器 —— 不叠加包装、不留全局可变状态。
@@ -219,6 +225,7 @@ class TimingCollector:
         self.loop_end = None
         self.vae_decode_s = None
         self.postprocess_s = None
+        self.prompt_cache_hit = None
 
 
 class TimingCallback:
@@ -254,6 +261,27 @@ def _eval_result(eval_fn, result):
         eval_fn(result)
 
 
+def _probe_prompt_cache_hit(args, kwargs):
+    """按 mflux 的键格式探测 prompt_cache 是否已含本次编码请求；探测不出返回 None。
+
+    ``QwenPromptEncoder.encode_prompt(prompt=..., negative_prompt=..., prompt_cache=..., ...)``
+    键为 ``f"{prompt}|NEG|{negative_prompt}"``；空 negative 会先被规整成单个空格。
+    """
+    def _get(name, idx):
+        if name in kwargs:
+            return kwargs[name]
+        return args[idx] if len(args) > idx else None
+
+    prompt = _get("prompt", 0)
+    negative = _get("negative_prompt", 1)
+    cache = _get("prompt_cache", 2)
+    if not isinstance(cache, dict) or not isinstance(prompt, str):
+        return None
+    if not negative or not str(negative).strip():
+        negative = " "
+    return f"{prompt}|NEG|{negative}" in cache
+
+
 def _install_hook(cls, name: str, kind: str, collector, eval_fn, eval_result: bool = True) -> bool:
     """把 ``cls.<name>``（mflux 里都是 staticmethod）包一层计时 + 显式 eval。
 
@@ -275,6 +303,14 @@ def _install_hook(cls, name: str, kind: str, collector, eval_fn, eval_result: bo
         _HOOK_ORIGINALS[key] = orig
 
     def wrapper(*args, **kwargs):
+        # text_encode 命中 prompt_cache 时 mflux 直接 return 缓存值、不重新编码 → elapsed≈0。
+        # 调用前先探测缓存键，命中则标记，让上层把 text_encode_s 置 null 而非伪装成 0.00。
+        cache_hit = None
+        if kind == "text_encode":
+            try:
+                cache_hit = _probe_prompt_cache_hit(args, kwargs)
+            except Exception:  # noqa: BLE001
+                cache_hit = None
         t0 = time.monotonic()
         result = orig(*args, **kwargs)
         if eval_result and eval_fn is not None:
@@ -282,6 +318,7 @@ def _install_hook(cls, name: str, kind: str, collector, eval_fn, eval_result: bo
         elapsed = time.monotonic() - t0
         if kind == "text_encode":
             collector.text_encode_s = elapsed
+            collector.prompt_cache_hit = cache_hit
         elif kind == "vae_decode":
             collector.vae_decode_s = elapsed
         elif kind == "postprocess":
@@ -401,6 +438,7 @@ class MfluxPipe:
         c = self.collector
         metrics = _denoise_metrics(c.loop_start, c.step_ts, c.loop_end, self.steps)
         metrics.update({
+            "prompt_cache_hit": c.prompt_cache_hit,
             "text_encode_s": None if c.text_encode_s is None else round(c.text_encode_s, 6),
             "vae_decode_s": None if c.vae_decode_s is None else round(c.vae_decode_s, 6),
             "postprocess_s": None if c.postprocess_s is None else round(c.postprocess_s, 6),
@@ -491,6 +529,7 @@ def run_one(pipe, item, out_dir: str, width: int, height: int, steps: int, spec=
         "batch_size": spec.get("batch_size", 1),
         "image_cleanup": spec.get("image_cleanup", "gc-cache"),
         "model_load_s": spec.get("model_load_s"),
+        "prompt_cache_hit": None,
         "text_encode_s": None,
         "first_step_s": None,
         "denoise_step_s": None,
@@ -538,9 +577,13 @@ def run_one(pipe, item, out_dir: str, width: int, height: int, steps: int, spec=
         for key in ("text_encode_s", "first_step_s", "denoise_step_s", "denoise_step_s_list",
                     "denoise_step_p50_s", "denoise_step_p95_s", "denoise_total_s", "excess_s",
                     "vae_decode_s", "postprocess_s", "mlx_peak_memory_gb",
-                    "mlx_active_memory_gb"):
+                    "mlx_active_memory_gb", "prompt_cache_hit"):
             if key in metrics:
                 rec[key] = metrics[key]
+        # 命中 prompt_cache → 这次编码没有真正执行，text_encode_s 不可用，标 null 不补 0。
+        # 假 pipe（无 cache 探测能力）返回 None 时不处理，保持原值。
+        if rec.get("prompt_cache_hit") is True:
+            rec["text_encode_s"] = None
         rec["timing_source"] = metrics.get("timing_source", getattr(pipe, "timing_source", None))
         rec["missing_hooks"] = metrics.get(
             "missing_hooks", list(getattr(pipe, "missing_hooks", []) or []))
@@ -566,6 +609,36 @@ def run_one(pipe, item, out_dir: str, width: int, height: int, steps: int, spec=
     return rec
 
 
+_WARMUP_PROMPT_POOL = (_DEFAULT_WARMUP_PROMPT, _DEFAULT_WARMUP_PROMPT_2)
+
+
+def _resolve_warmup_prompts(args) -> list:
+    """返回长度 >= n_warmup 的预热 prompt 列表（逐张互不相同）。
+
+    优先用 ``--warmup-prompts``（逗号分隔）；否则第 1 张取 ``--warmup-prompt``，
+    第 2 张起从内置备用池补。池子不够时用「内置 prompt + 序号」兜底，保证互不相同
+    （序号后缀足以让 prompt_cache 键不同），并在 stderr 提示。
+    """
+    n = max(0, int(args.warmup))
+    if args.warmup_prompts:
+        got = [x.strip() for x in str(args.warmup_prompts).split(",") if x.strip()]
+    else:
+        got = [args.warmup_prompt]
+    out = list(got)
+    i = 0
+    while len(out) < n:
+        cand = _WARMUP_PROMPT_POOL[i % len(_WARMUP_PROMPT_POOL)]
+        if i >= len(_WARMUP_PROMPT_POOL) or cand in out:
+            cand = f"{_DEFAULT_WARMUP_PROMPT} (variant {len(out) + 1})"
+        out.append(cand)
+        i += 1
+    if len(out) > n:
+        print(f"[bench_t2i] WARN: 提供了 {len(out)} 条预热 prompt 但 --warmup={n}，"
+              f"只用前 {n} 条", file=sys.stderr)
+        out = out[:n]
+    return out
+
+
 def _summary_base(args, width: int, height: int) -> dict:
     return {
         "task": "t2i",
@@ -583,6 +656,7 @@ def _summary_base(args, width: int, height: int) -> dict:
         "image_cleanup": args.image_cleanup,
         "warmup_runs": 0,
         "warmup_prompt": args.warmup_prompt,
+        "warmup_prompts": _resolve_warmup_prompts(args),
         "warmup_seed": int(args.warmup_seed),
         "model_load_s": None,
         "model_load_started_at_epoch": None,
@@ -619,6 +693,9 @@ def main(argv=None) -> int:
     p.add_argument("--batch-size", type=int, default=1)
     p.add_argument("--warmup", type=int, default=1, help="预热图张数（0 = 关闭；预热图不计入统计）")
     p.add_argument("--warmup-prompt", default=_DEFAULT_WARMUP_PROMPT)
+    p.add_argument("--warmup-prompts", default=None,
+                   help="多张预热图各自的 prompt，逗号分隔（逐张轮换，避免 prompt_cache 命中）。"
+                        "数量须 >= --warmup；不传则第 1 张用 --warmup-prompt、第 2 张起用内置备用 prompt")
     p.add_argument("--warmup-seed", type=int, default=1000)
     p.add_argument("--warm-first-step-ratio", type=float, default=1.5)
     p.add_argument("--warm-first-image-ratio", type=float, default=1.5)
@@ -643,6 +720,9 @@ def main(argv=None) -> int:
             print(f"  {it['prompt_id']} [{it.get('benchmark')}/{it.get('category')}] seed={it.get('seed')}")
         return 0
 
+    # ---- 预热 prompt 解析（多张必须互不相同，否则第 2 张起命中 prompt_cache）----
+    warmup_prompts = _resolve_warmup_prompts(args)
+
     # ---- 口径守卫：fail fast，不加载任何权重 --------------------------------
     if not args.model_path:
         print("[bench_t2i] 必须显式传 --model-path：mflux 的 qwen-image 别名默认指向 "
@@ -657,6 +737,22 @@ def main(argv=None) -> int:
     if width % 16 or height % 16:
         print(f"[bench_t2i] 分辨率必须是 16 的倍数（收到 {width}x{height}）：mflux 会静默向下取整，"
               "口径会漂", file=sys.stderr)
+        return 1
+
+    # 多张预热图 prompt 必须互不相同：mflux prompt_cache 键 = f"{prompt}|NEG|{negative}"
+    # （seed 不参与），重复 prompt 会让第 2 张起直接命中缓存、text_encode_s 变成 0.00。
+    n_warm_guard = max(0, int(args.warmup)) if items else 0
+    if len(set(warmup_prompts[:n_warm_guard])) != n_warm_guard:
+        print(f"[bench_t2i] --warmup={n_warm_guard} 但预热 prompt 有重复：{warmup_prompts[:n_warm_guard]!r}。"
+              "重复 prompt 会命中 mflux prompt_cache（键不含 seed）→ text_encode_s 变 0.00，"
+              "预热图失去意义。请传互不相同的 --warmup-prompts。", file=sys.stderr)
+        return 1
+    # 预热 prompt 不得与计分题重叠（方案 §5.2）：重叠会让计分题命中缓存
+    scored_prompts = {str(it.get("prompt")) for it in items}
+    overlap = [w for w in warmup_prompts[:n_warm_guard] if w in scored_prompts]
+    if overlap:
+        print(f"[bench_t2i] 预热 prompt 与计分题重叠：{overlap!r} → 计分题会命中 prompt_cache，"
+              "text_encode_s 失真。预热 prompt 必须与清单题不重叠。", file=sys.stderr)
         return 1
 
     mflux = _import_mflux()
@@ -707,7 +803,7 @@ def main(argv=None) -> int:
         os.makedirs(wdir, exist_ok=True)
         for i in range(n_warmup):
             wid = f"warmup_{i + 1:02d}"
-            witem = {"prompt_id": wid, "prompt": args.warmup_prompt,
+            witem = {"prompt_id": wid, "prompt": warmup_prompts[i],
                      "seed": int(args.warmup_seed) + i}
             wrec = run_one(pipe, witem, wdir, width, height, args.steps,
                            dict(spec_base, is_warmup=True, index_in_tier=i))

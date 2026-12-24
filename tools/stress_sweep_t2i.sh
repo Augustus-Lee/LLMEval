@@ -53,7 +53,7 @@ cd "$REPO" || { echo "[sweep] ERROR: 无法进入仓库根: $REPO" >&2; exit 1; 
 MODEL_NAME="${MODEL_NAME:-Qwen-Image}"
 ARTIFACT_ROOT="${ARTIFACT_ROOT:-$REPO/results/$MODEL_NAME}"
 MD="$ARTIFACT_ROOT"
-OUT="$MD/stress_sweep_t2i_$(date +%Y%m%d_%H%M%S)"
+OUT="${OUT:-$MD/stress_sweep_t2i_$(date +%Y%m%d_%H%M%S)}"
 mkdir -p "$OUT" || { echo "[sweep] ERROR: 无法创建产物目录: $OUT" >&2; exit 1; }
 
 # mflux 专用 venv（bench / stressor / monitor 都用它）
@@ -281,11 +281,15 @@ PARAMS_JSON=$(printf '{"quant":"%s","resolution":"%s","steps":%s,"guidance":%s,"
   "$WARM_FIRST_STEP_RATIO" "$WARM_FIRST_IMAGE_RATIO" "$SWEEP_MODE" "$COOLDOWN_S" \
   "$MODEL_REPO" "$MODEL_REVISION")
 HASH_FLAG=""; [ "$HASH_WEIGHTS" = "1" ] && HASH_FLAG="--hash-weights"
-"$PY" tools/snapshot_t2i_env.py --out "$OUT/env.json" --repo "$REPO" \
-  --calibration-file "$CALIBRATION_FILE" --manifest "$MANIFEST" \
-  --model-path "$MODEL_PATH" --model-repo "$MODEL_REPO" --model-revision "$MODEL_REVISION" \
-  --powermetrics-file "$PM_FILE" $HASH_FLAG --params-json "$PARAMS_JSON" \
-  || echo "[sweep] WARN: env.json 快照失败（不阻断）" >&2
+if [ ! -f "$OUT/env.json" ]; then
+  "$PY" tools/snapshot_t2i_env.py --out "$OUT/env.json" --repo "$REPO" \
+    --calibration-file "$CALIBRATION_FILE" --manifest "$MANIFEST" \
+    --model-path "$MODEL_PATH" --model-repo "$MODEL_REPO" --model-revision "$MODEL_REVISION" \
+    --powermetrics-file "$PM_FILE" $HASH_FLAG --params-json "$PARAMS_JSON" \
+    || echo "[sweep] WARN: env.json 快照失败（不阻断）" >&2
+else
+  log "[sweep] resume：${OUT}/env.json 已存在，保留首跑快照"
+fi
 
 # ---------------- bench 调用（每档唯一入口，保证 13 档参数完全一致）----------------
 run_bench() {
@@ -330,6 +334,10 @@ run_dim() {
   local dim="$1"; shift
   for tier in "$@"; do
     local unit="$OUT/${dim}_${tier}"
+    if [ -f "$unit/bench.done" ] && [ -f "$unit/mem_metrics.json" ]; then
+      log "[unit] ${dim} ${tier} skip（已完成 ${unit}，resume 不重跑）"
+      continue
+    fi
     mkdir -p "$unit"
     log "[unit] ${dim} ${tier} manifest=t2i_fixed6 start $(date +%H:%M:%S)"
 

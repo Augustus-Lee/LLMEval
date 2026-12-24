@@ -630,9 +630,17 @@ def build_config_html(root: Path, units: List[Dict[str, Any]], run_id: str, task
     gpu_meta = next(((u["stressor"].get("meta") or {}) for u in units
                      if u["resource"] == "gpu" and (u["stressor"].get("meta") or {}).get("gpu_mode")), {})
     gpu_kern = ""
-    if gpu_meta.get("mem_mat_size") and gpu_meta.get("comp_mat_size"):
-        gpu_kern = (f"（{_esc(str(gpu_meta.get('gpu_mode', 'mixed')))} 双内核："
-                    f"访存 matmul {gpu_meta['mem_mat_size']} + 算力 matmul {gpu_meta['comp_mat_size']}）")
+    if gpu_meta:
+        mode = gpu_meta.get("gpu_mode", "mixed")
+        if mode == "compute":
+            gpu_kern = (f"（{_esc(str(mode))} 纯算力：MLP FFN d={gpu_meta.get('comp_mat_size', '?')}"
+                        f"→4d→d ×{gpu_meta.get('comp_iters', '?')}）")
+        elif mode == "memory":
+            gpu_kern = (f"（{_esc(str(mode))} 仅访存：matmul {gpu_meta.get('mem_mat_size', '?')}"
+                        f"×{gpu_meta.get('mem_iters', '?')}）")
+        elif gpu_meta.get("mem_mat_size") and gpu_meta.get("comp_mat_size"):
+            gpu_kern = (f"（{_esc(str(mode))} 双内核："
+                        f"访存 matmul {gpu_meta['mem_mat_size']} + 算力 matmul {gpu_meta['comp_mat_size']}）")
     tiers_all = sorted({float(v["tier"]) for v in meta.values()
                         if v.get("resource") != "baseline" and _num_ok(v.get("tier"))})
     tier_txt = "/".join(f"{t:g}" for t in tiers_all) or "20/40/60/80"
@@ -1069,8 +1077,13 @@ def build_html(units: List[Dict[str, Any]], task: str, run_id: str, out_html: Pa
         elif u["resource"] == "gpu" and st["gpu_duty"] is not None:
             achieved = f"GPU duty {st['gpu_duty']:.2f}"
             if smeta.get("gpu_mode"):
-                achieved += f"（{smeta['gpu_mode']}"
-                if smeta.get("mem_mat_size") and smeta.get("comp_mat_size"):
+                gmode = smeta["gpu_mode"]
+                achieved += f"（{gmode}"
+                if gmode == "compute" and smeta.get("comp_mat_size"):
+                    achieved += f"：MLP FFN d={smeta['comp_mat_size']}→4d→d ×{smeta.get('comp_iters', '?')}"
+                elif gmode == "memory" and smeta.get("mem_mat_size"):
+                    achieved += f"：访存 {smeta['mem_mat_size']}"
+                elif gmode == "mixed" and smeta.get("mem_mat_size") and smeta.get("comp_mat_size"):
                     achieved += f"：访存 {smeta['mem_mat_size']} + 算力 {smeta['comp_mat_size']}"
                 achieved += "）"
         elif u["resource"] == "bandwidth" and st["bw_measured_gb_s"] is not None:
@@ -1105,32 +1118,6 @@ def build_html(units: List[Dict[str, Any]], task: str, run_id: str, out_html: Pa
             f"<td>{_esc(achieved)}</td></tr>"
         )
 
-    seg_head = ("<tr><th>单元</th><th>load_s</th>"
-                "<th>prefill 总量 (s)</th>"
-                "<th>〔组成〕text_encode_s</th><th>〔组成〕first_step_s</th>"
-                "<th>denoise 均值 (s)</th><th>首步/稳态</th>"
-                "<th>高噪 step p50/p95 (s)</th><th>低噪 step p50/p95 (s)</th>"
-                "<th>专家切换 (s)</th><th>VAE 解码 (s)</th><th>编码落盘 (s)</th>"
-                "<th>热启动校验</th><th>计时来源</th></tr>")
-    seg_rows = []
-    for u in sorted(units, key=lambda x: (ORDER[x["resource"]], x["tier"])):
-        sg = u["segments"]
-        w = u["warm"]
-        warm_txt = f"热 {w['n_warm']} / 冷 {w['n_cold']} / 未知 {w['n_unknown']}"
-        src = ", ".join(w["timing_sources"]) if w["timing_sources"] else "—"
-        seg_rows.append(
-            f"<tr><td>{u['name']}</td><td>{_f(sg['load_s'])}</td>"
-            f"<td><b>{_f(sg.get('prefill_total_s'))}</b></td>"
-            f"<td>{_f(sg['text_encode_s'])}</td>"
-            f"<td>{_f(sg['first_step_s'])}</td><td>{_f(sg['denoise_step_s'])}</td>"
-            f"<td>{_f(sg['first_step_ratio'])}</td>"
-            f"<td>{_f(sg['denoise_high_step_p50_s'])} / {_f(sg['denoise_high_step_p95_s'])}</td>"
-            f"<td>{_f(sg['denoise_low_step_p50_s'])} / {_f(sg['denoise_low_step_p95_s'])}</td>"
-            f"<td>{_f(sg['expert_switch_s'])}</td><td>{_f(sg['vae_decode_s'])}</td>"
-            f"<td>{_f(sg['save_s'])}</td><td>{_esc(warm_txt)}</td><td>{_esc(src)}</td></tr>"
-        )
-    n_cold_total = sum(u["warm"]["n_cold"] for u in units)
-    n_unknown_total = sum(u["warm"]["n_unknown"] for u in units)
 
     # —— 机制 / 口径说明：全部由本轮数据聚合，缺数据则整条不写 ——
     base_unit = baseline_units[0] if baseline_units else None
@@ -1189,41 +1176,8 @@ def build_html(units: List[Dict[str, Any]], task: str, run_id: str, out_html: Pa
         txt += "。GPU / 带宽档该窗口的 GPU 活跃度主要来自 stressor 自身，不代表模型。"
         enc_txt = txt
 
-    # (2) e2e 由 denoise 决定 + denoise 访存受限
-    denoise_note = ""
-    shares = []
-    for u in units:
-        dt, e2e = u["segments"].get("denoise_total_s"), u["e2e"]
-        if _finite(dt) and _finite(e2e) and float(e2e) > 0:
-            shares.append(float(dt) / float(e2e) * 100.0)
-    base_share = None
-    if base_unit is not None:
-        dt, e2e = base_unit["segments"].get("denoise_total_s"), base_unit["e2e"]
-        if _finite(dt) and _finite(e2e) and float(e2e) > 0:
-            base_share = float(dt) / float(e2e) * 100.0
+
     res_all = [u["monitor"].get("gpu_usage_pct") for u in units]
-    res_rng = _rng(res_all, 1, "%")
-    if base_share is not None and res_rng:
-        bits = [f"本轮 e2e 中 denoise 合计占 {base_share:.1f}%（各档 {_rng(shares, 1, '%')}）"
-                "→ e2e 曲线本质是 denoise 曲线"]
-        busy_txt = "（近乎满载）" if max(float(v) for v in res_all if _finite(v)) >= 95.0 else ""
-        bits.append(f"denoise 期 GPU active residency 均值 {res_rng}{busy_txt}，但 baseline 的 GPU 频率均值只有 "
-                    f"{_val(base_mon.get('gpu_freq_mhz'), 0, ' MHz') or 'N/A'}"
-                    f"（最高档 {_val(base_mon.get('gpu_max_freq_mhz'), 0, ' MHz') or 'N/A'}，"
-                    f"频率加权有效利用率 {_val(base_mon.get('gpu_effective_utilization_pct'), 1, '%') or 'N/A'}）、"
-                    f"功耗 {_val((float(base_mon['gpu_power_mw']) / 1000.0) if _finite(base_mon.get('gpu_power_mw')) else None, 1, ' W') or 'N/A'}"
-                    " → GPU 在等内存而非等算力（访存受限）")
-        den_getter = lambda u: u["segments"].get("denoise_step_s")
-        den_rel = _rel_txt(den_getter)
-        if den_rel:
-            cpu_v = _rel_vals("cpu", den_getter)
-            bw_v = _rel_vals("bandwidth", den_getter)
-            gpu_v = _rel_vals("gpu", den_getter)
-            lead = ""
-            if cpu_v and bw_v and gpu_v and max(cpu_v) < max(bw_v) and max(cpu_v) < max(gpu_v):
-                lead = "因此抢内存带宽的 stressor（带宽档、含访存内核的 GPU 档）对 denoise 的影响明显大于 CPU 档："
-            bits.append(f"{lead}各档 <code>denoise_step_s</code> 相对 baseline 的增幅：{den_rel}")
-        denoise_note = _callout("info", "e2e ≈ denoise，且 denoise 访存受限：", "；".join(bits) + "。")
 
     # (3) GPU 列口径：active residency 无区分度，看频率 / 功耗 / 有效利用率
     gpu_col_note = ""
@@ -1244,10 +1198,20 @@ def build_html(units: List[Dict[str, Any]], task: str, run_id: str, out_html: Pa
     gpu_meta = next(((u["stressor"].get("meta") or {}) for u in by_res["gpu"]
                      if (u["stressor"].get("meta") or {}).get("gpu_mode")), {})
     if gpu_meta:
-        sbits.append(f"GPU stressor 为 <code>{gpu_meta.get('gpu_mode')}</code> 双内核"
-                     f"（访存 matmul {gpu_meta.get('mem_mat_size', '?')}×{gpu_meta.get('mem_iters', '?')}"
-                     f" + 算力 matmul {gpu_meta.get('comp_mat_size', '?')}×{gpu_meta.get('comp_iters', '?')}，"
-                     "同一 duty 门控）→ 不是纯算力压力，同样抢内存带宽")
+        gmode = gpu_meta.get("gpu_mode", "mixed")
+        if gmode == "compute":
+            sbits.append(f"GPU stressor 为 <code>compute</code> 纯算力内核"
+                         f"（MLP FFN d={gpu_meta.get('comp_mat_size', '?')}→4d→d，"
+                         f"×{gpu_meta.get('comp_iters', '?')}，同一 duty 门控）→ 只抢 GPU 算力/频率，不刻意抢内存带宽")
+        elif gmode == "memory":
+            sbits.append(f"GPU stressor 为 <code>memory</code> 仅访存内核"
+                         f"（matmul {gpu_meta.get('mem_mat_size', '?')}×{gpu_meta.get('mem_iters', '?')}，"
+                         "同一 duty 门控）→ 抢统一内存带宽")
+        else:
+            sbits.append(f"GPU stressor 为 <code>{gmode}</code> 双内核"
+                         f"（访存 matmul {gpu_meta.get('mem_mat_size', '?')}×{gpu_meta.get('mem_iters', '?')}"
+                         f" + 算力 matmul {gpu_meta.get('comp_mat_size', '?')}×{gpu_meta.get('comp_iters', '?')}，"
+                         "同一 duty 门控）→ 不是纯算力压力，同样抢内存带宽")
     bw_units = by_res["bandwidth"]
     if bw_units:
         meas = next(((u["stressor"].get("meta") or {}).get("extra_measurement") for u in bw_units
@@ -1401,17 +1365,10 @@ def build_html(units: List[Dict[str, Any]], task: str, run_id: str, out_html: Pa
                     '<b><code>prefill_total_s</code> 对应文本线的 prefill 侧（主判据）</b>，'
                     '<code>denoise_step_p50/p95</code> 对应 decode 侧。'
                     '表中「〔组成〕」两列仅供拆解参考，<b>不得单独用于趋势判断</b>（分界点漂移见上方口径说明）。</p>')
-        warm_note = (f'<div class="callout {"warn" if (n_cold_total or n_unknown_total) else "info"}">'
-                     '<b>热启动校验（双判据）：</b>mflux 每档新进程 → 必然冷启动，预热图吸收一次性代价后，'
-                     '同时看逐张 <code>first_step_s / denoise_step_p50_s ≤ --warm-first-step-ratio</code>（首步/稳态列）'
-                     '与档级 <code>first_image_ratio</code>（见「生图专属指标」）。'
-                     f'本轮含冷启动代价（非热态）记录 {n_cold_total} 条、未知 {n_unknown_total} 条；'
-                     '非热态记录的 e2e 与吞吐不可与热态直接比较（只作标注，不重跑）。</div>')
     else:
         data_note = '{data_note}'
         metric_note = '{metric_note}'
         seg_note = '{seg_note}'
-        warm_note = f'<div class="callout {"warn" if (n_cold_total or n_unknown_total) else "info"}"><b>热启动校验（双判据）：</b>loader 节点一定会执行且<b>不含权重真正载入</b>（权重在首个采样步内载入），因此同时看 <code>load_s ≤ --warm-load-threshold</code> 与 <code>first_step_s / 高噪 step p50 ≤ --warm-first-step-ratio</code>（首步/稳态列）。本轮含冷启动代价（非热态）记录 {n_cold_total} 条、未知 {n_unknown_total} 条；非热态档位的 e2e 与吞吐不可与其余档位直接比较，需扣除冷启动代价或重跑。</div>'
 
     body = f"""
 <div class="wrap">
@@ -1444,15 +1401,7 @@ def build_html(units: List[Dict[str, Any]], task: str, run_id: str, out_html: Pa
 </section>
 
 <section>
-<h2>五、分段计时与热启动校验（主指标）</h2>
-<p class="muted">分段与逐步耗时来自 ComfyUI <code>/ws</code> 的 executing / progress 事件；<code>first_step_s</code> 对应文本线的 prefill 侧，<code>denoise_*_step_p50/p95</code> 对应 decode 侧。</p>
-<div class="table-wrap"><table>{seg_head}{''.join(seg_rows)}</table></div>
-{warm_note}
-{denoise_note}
-</section>
-
-<section>
-<h2>六、资源监控（均值 + 峰值）</h2>
+<h2>五、资源监控（均值 + 峰值）</h2>
 <div class="table-wrap"><table>{mon_head}{''.join(mon_rows)}</table></div>
 <div class="callout warn"><b>说明：</b>stressor 达成值为该档 stressor_status.jsonl 的均值；GPU/带宽档位表示压测 duty 强度，不是模型实时利用率。峰值为 monitor/metrics.jsonl 的极值（内存峰值、available 最低、swap 峰值与增量、compressor 峰值）。内存 / swap 与模型常驻占用的因果拆分需另备模型加载前基线，缺失时保持保守结论。</div>
 {gpu_col_note}
@@ -1460,7 +1409,7 @@ def build_html(units: List[Dict[str, Any]], task: str, run_id: str, out_html: Pa
 </section>
 
 {t2i_html}{recheck_html}<section>
-<h2>七、结论与注意事项</h2>
+<h2>六、结论与注意事项</h2>
 {cross_stage_note}
 {enc_concl_note}
 <div class="callout info"><b>样本量限制：</b>本轮共 {total} 题（{len(units)} 档位单元），单并发 batch=1；档位结论以端到端耗时趋势与分段计时为主。</div>

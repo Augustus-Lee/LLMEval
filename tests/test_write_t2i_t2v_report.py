@@ -527,7 +527,7 @@ class MechanismNotesTest(unittest.TestCase):
             self.assertIn("mixed", html)
             self.assertIn("访存 2048 + 算力 256", html)
             # 机制 / 口径说明
-            for title in ("文本编码在 CPU 上执行：", "e2e ≈ denoise，且 denoise 访存受限：",
+            for title in ("文本编码在 CPU 上执行：",
                           "GPU 列口径：", "stressor 口径：", "样本量与指标独立性："):
                 self.assertIn(title, html)
             # 用户要求删除的两条结论
@@ -545,12 +545,12 @@ class MechanismNotesTest(unittest.TestCase):
             self.assertLess(html.index("四、其它关键指标 vs 档位"),
                             html.index("三指标敏感度（各资源最高竞争档）："))
             self.assertLess(html.index("三指标敏感度（各资源最高竞争档）："),
-                            html.index("五、分段计时与热启动校验"))
+                            html.index("五、资源监控（均值 + 峰值）"))
             # 「文本编码在 CPU 上执行」只保留结论一份
             self.assertEqual(html.count("文本编码在 CPU 上执行："), 1)
-            self.assertLess(html.index("七、结论与注意事项"),
+            self.assertLess(html.index("六、结论与注意事项"),
                             html.index("文本编码在 CPU 上执行："))
-            self.assertLess(html.index("七、结论与注意事项"),
+            self.assertLess(html.index("六、结论与注意事项"),
                             html.index("跨阶段影响（Apple Silicon 统一内存）："))
 
     def test_sensitivity_ranking_and_reason(self):
@@ -741,7 +741,7 @@ class ConfigSectionTest(unittest.TestCase):
             html = out.read_text(encoding="utf-8")
             self.assertIn("一、评测配置", html)
             self.assertIn("二、评测概览", html)
-            self.assertIn("七、结论与注意事项", html)
+            self.assertIn("六、结论与注意事项", html)
             self.assertIn("20,762 个采样", html)
             self.assertLess(html.index("一、评测配置"), html.index("二、评测概览"))
 
@@ -893,7 +893,7 @@ class T2iReportTest(unittest.TestCase):
             self.assertEqual(base["mem_metrics"]["flags"], ["gate_unmet"])
             self.assertEqual(set(base["t2i"]["pixel_sha256"]), {"a", "b"})
             # 只加表格，不加图：生图章节里不得出现 SVG（原有图表数量不受影响）
-            t2i_block = html[html.index("生图专属指标"):].split("七、结论与注意事项")[0]
+            t2i_block = html[html.index("生图专属指标"):].split("六、结论与注意事项")[0]
             self.assertNotIn("<svg", t2i_block)
             self.assertGreaterEqual(html.count('<svg class="chart-svg"'), 1)
 

@@ -17,12 +17,13 @@
   - 热启动校验：is_warm（load_s ≤ --warm-load-threshold 为热态），报告按档统计 热/冷/未知。
   - 资源峰值取 monitor/metrics.jsonl 的极值（内存峰值、available 最低、swap 峰值与增量、compressor 峰值）。
   - 预热条落在 <root>/prewarm/，不是 <dim>_<tier>/ 单元，天然不计入报告。
-  - prefill 侧主判据 = prefill_total_s（逐张 text_encode_s + first_step_s 后取均值）。
+  - prefill 侧主判据 = text_encode_plus_first_step_s（逐张 text_encode_s + first_step_s 后取均值）。
     两个组成项的计时分界点是 mflux call_before_loop 回调，MLX 惰性求值 + mmap 换入使
     同一笔开销落在哪个区间随机 → 实测两者 Pearson r ≈ −0.83，单独解读会得出错误趋势，
-    故报告中降级为「〔组成〕」列与拆分图。
-  - 图表：端到端耗时 + 其它关键指标（prefill_total_s / denoise_step_s /
-    video_sec_per_hour 主图；text_encode_s / first_step_s 作为组成项拆分图）各一张「vs 档位」折线图，口径与端到端图一致（三条折线 + 0% baseline 点）；
+    故 HTML 不再单独展示组成项（图与敏感度行均已移除）；组成项均值仅保留在 metrics JSON
+    的 segments 里供追溯。
+  - 图表：端到端耗时 + 其它关键指标（text_encode_plus_first_step_s / denoise_step_s /
+    video_sec_per_hour）各一张「vs 档位」折线图，口径与端到端图一致（三条折线 + 0% baseline 点）；
     指标全为 N/A 时不出图（不补 0）。
   - ``--exclude <单元目录名>``（可重复或逗号分隔）：把指定档位单元（如内存换页严重的
     bandwidth_80）整体排除出 HTML 与 metrics；原始 sweep 数据不动，缺档位的折线断点不补 0。
@@ -237,7 +238,7 @@ def _segment_means(ok_rows: List[Dict[str, Any]]) -> Dict[str, Optional[float]]:
     # 只对两条都齐全的记录求和，缺任一则不计入 → 全缺时为 None，不补 0。
     pf = [float(r["text_encode_s"]) + float(r["first_step_s"])
           for r in ok_rows if _finite(r.get("text_encode_s")) and _finite(r.get("first_step_s"))]
-    out["prefill_total_s"] = _mean(pf) if pf else None
+    out["text_encode_plus_first_step_s"] = _mean(pf) if pf else None
     return out
 
 
@@ -1015,17 +1016,12 @@ def build_html(units: List[Dict[str, Any]], task: str, run_id: str, out_html: Pa
 
     # 其它关键指标：与端到端图同口径（横轴档位、三条折线、0% = baseline）
     extra_specs = [
-        ("预填充总耗时 prefill_total_s vs 档位（CPU / GPU / 带宽，0% = 无压测对照）",
-         lambda u: u["segments"].get("prefill_total_s"), "prefill_total_s (s)", lambda v: f"{v:.2f} s"),
+        ("文本编码+首步总耗时 text_encode_plus_first_step_s vs 档位（CPU / GPU / 带宽，0% = 无压测对照）",
+         lambda u: u["segments"].get("text_encode_plus_first_step_s"), "text_encode_plus_first_step_s (s)", lambda v: f"{v:.2f} s"),
         ("去噪单步均值 denoise_step_s vs 档位（CPU / GPU / 带宽，0% = 无压测对照）",
          lambda u: u["segments"].get("denoise_step_s"), "denoise_step_s (s)", lambda v: f"{v:.2f} s"),
         ("视频产出率 video_sec_per_hour vs 档位（CPU / GPU / 带宽，0% = 无压测对照）",
          lambda u: u.get("video_sec_per_hour"), "video_sec_per_hour (秒视频/小时)", lambda v: f"{v:.3f} s/h"),
-        # —— 以下为 prefill_total_s 的组成项，仅供拆解参考，不作趋势判据 ——
-        ("〔组成项〕文本编码耗时 text_encode_s vs 档位（prefill 拆分，勿单独解读趋势）",
-         lambda u: u["segments"].get("text_encode_s"), "text_encode_s (s)", lambda v: f"{v:.2f} s"),
-        ("〔组成项〕首步耗时 first_step_s vs 档位（prefill 拆分，勿单独解读趋势）",
-         lambda u: u["segments"].get("first_step_s"), "first_step_s (s)", lambda v: f"{v:.2f} s"),
     ]
     extra_charts = []
     for title, getter, y_label, fmt in extra_specs:
@@ -1165,10 +1161,10 @@ def build_html(units: List[Dict[str, Any]], task: str, run_id: str, out_html: Pa
         if cluster_txt:
             bits.append(f"同期 CPU 簇活跃度 {cluster_txt}")
         txt = "，".join(bits) + " → <b>UMT5 文本编码实际在 CPU 上执行</b>"
-        enc_getter = lambda u: u["segments"].get("text_encode_s")
+        enc_getter = lambda u: u["segments"].get("text_encode_plus_first_step_s")
         enc_rel = _rel_txt(enc_getter)
         if enc_rel:
-            txt += f"；<code>text_encode_s</code> 相对 baseline 的增幅：{enc_rel}"
+            txt += f"；<code>text_encode_plus_first_step_s</code>（含 CPU 编码与 GPU 首步）相对 baseline 的增幅：{enc_rel}"
             cpu_max = max(_rel_vals("cpu", enc_getter), default=None)
             gpu_max = max(_rel_vals("gpu", enc_getter), default=None)
             if cpu_max is not None and gpu_max is not None and cpu_max > gpu_max:
@@ -1256,22 +1252,15 @@ def build_html(units: List[Dict[str, Any]], task: str, run_id: str, out_html: Pa
         "对于 Apple Silicon 统一内存架构，CPU 和 GPU 的内存访问竞争具有跨计算阶段的影响。</b>")
     enc_concl_note = _callout("info", "文本编码在 CPU 上执行：", enc_txt)
 
-    sens_metrics = (("prefill_total_s", "预填充总量（主判据）"),
-                    ("text_encode_s", "〔组成〕文本编码"),
-                    ("first_step_s", "〔组成〕首步"),
+    sens_metrics = (("text_encode_plus_first_step_s", "文本编码+首步总量（主判据）"),
                     ("denoise_step_s", "去噪单步"))
 
     def _sens_reason(top_key: str, res: str) -> str:
-        if top_key == "prefill_total_s":
+        if top_key == "text_encode_plus_first_step_s":
             if res == "bandwidth":
                 return ("预填充 = 文本编码（CPU）+ 首步（GPU），两者都要流式读取权重，"
                         "与 stressor 争用同一内存通道 → 跨阶段影响")
             return "预填充跨 CPU（编码）与 GPU（首步）两个阶段，受资源争用与内存换页共同影响"
-        if top_key == "text_encode_s":
-            if res == "bandwidth":
-                return ("统一内存架构下，CPU 侧文本编码要流式读取文本编码器权重，"
-                        "与 GPU 侧去噪争用同一内存通道 → 跨阶段影响")
-            return "文本编码在 CPU 上执行，CPU 争用直接抢占编码线程"
         return ("首步与去噪在 GPU 上执行，stressor 抢 GPU 时间片与内存带宽；"
                 "文本编码在 CPU 上执行，受影响小")
 
@@ -1302,7 +1291,7 @@ def build_html(units: List[Dict[str, Any]], task: str, run_id: str, out_html: Pa
             mono = True
             for r in ("cpu", "gpu", "bandwidth"):
                 us = sorted(by_res[r], key=lambda u: u["tier"])
-                for key, _label in (("prefill_total_s", ""), ("denoise_step_s", "")):
+                for key, _label in (("text_encode_plus_first_step_s", ""), ("denoise_step_s", "")):
                     b = base_unit["segments"].get(key)
                     if not _finite(b) or float(b) == 0:
                         continue
@@ -1310,10 +1299,10 @@ def build_html(units: List[Dict[str, Any]], task: str, run_id: str, out_html: Pa
                            for u in us if _finite(u["segments"].get(key))]
                     if any(x > y + 1e-9 for x, y in zip(seq, seq[1:])):
                         mono = False
-            # 「最敏感」只在主判据之间排名（prefill_total_s / denoise_step_s）；
-            # 组成项（text_encode_s / first_step_s）不参与排名 —— 它们与 prefill_total_s
-            # 共线且分界点随机漂移，参与排名会随机压过主判据。
-            _PRIMARY_KEYS = ("prefill_total_s", "denoise_step_s")
+            # 「最敏感」只在主判据之间排名（text_encode_plus_first_step_s / denoise_step_s）。
+            # 组成项（text_encode_s / first_step_s）不再单独展示：分界点随机漂移，
+            # 单独解读会得出错误趋势，仅保留在 metrics JSON 的 segments 里供追溯。
+            _PRIMARY_KEYS = ("text_encode_plus_first_step_s", "denoise_step_s")
             lines = []
             for r, tier, rels in cols:
                 ranked = sorted(rels.items(), key=lambda kv: kv[1], reverse=True)
@@ -1329,8 +1318,8 @@ def build_html(units: List[Dict[str, Any]], task: str, run_id: str, out_html: Pa
                 lines.append(line)
             tail = "；".join(lines) + "。"
             if mono:
-                tail += "三个指标随档位升高均单调上升。"
-            sens_note = _callout("info", "三指标敏感度（各资源最高竞争档）：", table + tail)
+                tail += "两个指标随档位升高均单调上升。"
+            sens_note = _callout("info", "两指标敏感度（各资源最高竞争档）：", table + tail)
 
     t2i_html = ""
     if task == "t2i":
@@ -1345,7 +1334,7 @@ def build_html(units: List[Dict[str, Any]], task: str, run_id: str, out_html: Pa
                      '取不到时显示 N/A，不补 0。预热图落在 <code>&lt;unit&gt;/bench/warmup/</code>，不计入任何档位；'
                      'mflux 每档新进程 → 每档必然冷启动。</div>')
         metric_note = ('<div class="callout info"><b>口径：</b>'
-                       '<b><code>prefill_total_s</code> = 逐张 <code>text_encode_s + first_step_s</code> 后取档内均值'
+                       '<b><code>text_encode_plus_first_step_s</code> = 逐张 <code>text_encode_s + first_step_s</code> 后取档内均值'
                        '（对应文本线的 prefill 侧，<b>本报告的主判据</b>）</b>；'
                        '<code>text_encode_s</code> = Qwen2.5-VL 文本编码耗时（正 + 负两条 prompt，'
                        '显式 <code>mx.eval</code> 后停表）；<code>first_step_s</code> = 去噪第 1 步耗时'
@@ -1359,12 +1348,13 @@ def build_html(units: List[Dict[str, Any]], task: str, run_id: str, out_html: Pa
                        '<b>r = −0.83</b>（强负相关）：单指标在档内可差 5–16 倍，'
                        '而两者之和只差 1.06–1.42 倍。因此<b>单独读任一组成项都会得出错误趋势</b>'
                        '（例如某档 <code>text_encode_s</code> 升高而 <code>first_step_s</code> 下降，'
-                       '实际 prefill 总量并未变化），必须以 <code>prefill_total_s</code> 为准。</div>')
+                       '实际合计并未变化），必须以 <code>text_encode_plus_first_step_s</code> 为准。</div>')
         seg_note = ('<p class="muted">分段与逐步耗时来自 mflux callbacks（<code>call_before_loop / call_in_loop / '
                     'call_after_loop</code>，in-loop 先 <code>mx.eval</code> 再取时间戳）与 3 个包装 hook；'
-                    '<b><code>prefill_total_s</code> 对应文本线的 prefill 侧（主判据）</b>，'
+                    '<b><code>text_encode_plus_first_step_s</code> 对应文本线的 prefill 侧（主判据）</b>，'
                     '<code>denoise_step_p50/p95</code> 对应 decode 侧。'
-                    '表中「〔组成〕」两列仅供拆解参考，<b>不得单独用于趋势判断</b>（分界点漂移见上方口径说明）。</p>')
+                    '组成项 <code>text_encode_s</code> / <code>first_step_s</code> 不再单独出图/列表'
+                    '（分界点漂移见上方口径说明），均值仅存 metrics JSON 供追溯。</p>')
     else:
         data_note = '{data_note}'
         metric_note = '{metric_note}'

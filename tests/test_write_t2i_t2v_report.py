@@ -155,7 +155,7 @@ class MemContaminatedTest(unittest.TestCase):
             self.assertEqual(u["errors"], [])
 
 class ExtraChartsTest(unittest.TestCase):
-    """其它关键指标（text_encode_s / first_step_s / denoise_step_s / video_sec_per_hour）图表。"""
+    """其它关键指标（text_encode_plus_first_step_s / denoise_step_s / video_sec_per_hour）图表。"""
 
     def _units(self, root: Path, task: str = "t2v"):
         def unit(name, e2e, text_enc, first, step):
@@ -173,29 +173,28 @@ class ExtraChartsTest(unittest.TestCase):
                 unit("gpu_20", 2650.0, 11.5, 135.0, 131.0),
                 unit("bandwidth_20", 2580.0, 13.0, 133.0, 127.0)]
 
-    def test_five_extra_charts_with_prefill_total_as_primary(self):
-        """prefill_total_s 为主图；text_encode_s / first_step_s 降级为〔组成项〕拆分图。"""
+    def test_three_extra_charts_without_component_charts(self):
+        """text_encode_plus_first_step_s 为主图；text_encode_s / first_step_s 组成项图已删除。"""
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             out = root / "report.html"
             build_html(self._units(root), "t2v", "t2v_20261215_000007", out)
             html = out.read_text(encoding="utf-8")
-            # 主图：prefill_total_s 必须在，且不带〔组成项〕标记
-            self.assertIn("prefill_total_s vs 档位", html)
-            self.assertNotIn("〔组成项〕预填充总耗时", html)
-            # 组成项图保留，但标题必须带〔组成项〕+ 勿单独解读趋势的提示
-            for key in ("〔组成项〕文本编码耗时 text_encode_s", "〔组成项〕首步耗时 first_step_s"):
-                self.assertIn(key, html)
-            self.assertIn("勿单独解读趋势", html)
+            # 主图：text_encode_plus_first_step_s 必须在
+            self.assertIn("text_encode_plus_first_step_s vs 档位", html)
+            # 组成项单独图已删除
+            self.assertNotIn("〔组成项〕", html)
+            self.assertNotIn("text_encode_s vs 档位", html.replace("text_encode_plus_first_step_s vs 档位", ""))
+            self.assertNotIn("首步耗时 first_step_s vs 档位", html)
             self.assertIn("denoise_step_s vs 档位", html)
             self.assertIn("video_sec_per_hour vs 档位", html)
-            # 端到端 1 张 + 其它 5 张（prefill_total / denoise / video / 2 张组成项）
-            self.assertEqual(html.count('<svg class="chart-svg"'), 6)
+            # 端到端 1 张 + 其它 3 张（合计 / denoise / video）
+            self.assertEqual(html.count('<svg class="chart-svg"'), 4)
             self.assertIn("四、其它关键指标 vs 档位", html)
             self.assertIn("视频秒/小时", html)
 
     def test_prefill_total_is_per_row_sum_not_sum_of_means(self):
-        """prefill_total_s 必须逐张相加再取均值，不能用两个均值相加。"""
+        """text_encode_plus_first_step_s 必须逐张相加再取均值，不能用两个均值相加。"""
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             d = root / "baseline_0"
@@ -216,13 +215,13 @@ class ExtraChartsTest(unittest.TestCase):
             _write_jsonl(d / "workload.jsonl", rows)
             u = collect_unit(d, {})
             # 只用齐全的两张：(10+100 + 30+200) / 2 = 170
-            self.assertAlmostEqual(u["segments"]["prefill_total_s"], 170.0, places=6)
+            self.assertAlmostEqual(u["segments"]["text_encode_plus_first_step_s"], 170.0, places=6)
             # 组成项均值仍按各自可用记录算（te 含第三张）
             self.assertAlmostEqual(u["segments"]["text_encode_s"], (10.0 + 30.0 + 999.0) / 3, places=6)
             self.assertAlmostEqual(u["segments"]["first_step_s"], 150.0, places=6)
 
     def test_prefill_total_none_when_components_missing(self):
-        """两个组成项都缺时 prefill_total_s 为 None，不补 0。"""
+        """两个组成项都缺时 text_encode_plus_first_step_s 为 None，不补 0。"""
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             d = root / "baseline_0"
@@ -230,7 +229,7 @@ class ExtraChartsTest(unittest.TestCase):
                 {"task": "t2i", "end_to_end_s": 300.0, "error": None, "denoise_step_s": 5.0},
             ])
             u = collect_unit(d, {})
-            self.assertIsNone(u["segments"]["prefill_total_s"])
+            self.assertIsNone(u["segments"]["text_encode_plus_first_step_s"])
 
     def test_video_sec_per_hour_value(self):
         with tempfile.TemporaryDirectory() as td:
@@ -536,15 +535,15 @@ class MechanismNotesTest(unittest.TestCase):
             self.assertIn("UMT5 文本编码实际在 CPU 上执行", html)
             self.assertIn("mixed_open_loop", html)
             self.assertIn("converged 比例仅", html)
-            # 结论节新增：跨阶段影响 + 文本编码段落复用 + 三指标敏感度
+            # 结论节新增：跨阶段影响 + 文本编码段落复用 + 两指标敏感度
             self.assertIn("跨阶段影响（Apple Silicon 统一内存）：", html)
             self.assertIn("带宽竞争不仅影响 GPU 去噪阶段，也可能影响 CPU 执行的文本编码阶段。", html)
             self.assertIn("对于 Apple Silicon 统一内存架构，CPU 和 GPU 的内存访问竞争具有跨计算阶段的影响。", html)
-            self.assertIn("三指标敏感度（各资源最高竞争档）：", html)
+            self.assertIn("两指标敏感度（各资源最高竞争档）：", html)
             # 敏感度说明放在「四、其它关键指标 vs 档位」末尾，不在结论节
             self.assertLess(html.index("四、其它关键指标 vs 档位"),
-                            html.index("三指标敏感度（各资源最高竞争档）："))
-            self.assertLess(html.index("三指标敏感度（各资源最高竞争档）："),
+                            html.index("两指标敏感度（各资源最高竞争档）："))
+            self.assertLess(html.index("两指标敏感度（各资源最高竞争档）："),
                             html.index("五、资源监控（均值 + 峰值）"))
             # 「文本编码在 CPU 上执行」只保留结论一份
             self.assertEqual(html.count("文本编码在 CPU 上执行："), 1)
@@ -554,17 +553,16 @@ class MechanismNotesTest(unittest.TestCase):
                             html.index("跨阶段影响（Apple Silicon 统一内存）："))
 
     def test_sensitivity_ranking_and_reason(self):
-        """敏感度：prefill_total_s 为主判据，两个组成项标〔组成〕，原因按主判据给。"""
+        """敏感度：text_encode_plus_first_step_s 为主判据，组成项行已删除，原因按主判据给。"""
         with tempfile.TemporaryDirectory() as td:
             root = self._root(td)
             out = Path(td) / "report.html"
             build_html(self._units(root), "t2v", "t2v_20261216_220018", out)
             html = out.read_text(encoding="utf-8")
             self.assertIn("指标（相对 baseline）", html)
-            # 主判据 + 两个组成项 + 去噪
-            self.assertIn("prefill_total_s</code>（预填充总量（主判据））", html)
-            self.assertIn("text_encode_s</code>（〔组成〕文本编码）", html)
-            self.assertIn("first_step_s</code>（〔组成〕首步）", html)
+            # 主判据 + 去噪；组成项行不再出现
+            self.assertIn("text_encode_plus_first_step_s</code>（文本编码+首步总量（主判据））", html)
+            self.assertNotIn("〔组成〕", html)
             self.assertIn("denoise_step_s</code>（去噪单步）", html)
             # 合成数据：baseline te=11 fs=121 → prefill=132；denoise=118
             #   cpu_20  te=11.1 fs=127.5 → prefill=138.6 (+5.0%)；denoise 124.5 (+5.5%)
@@ -574,14 +572,14 @@ class MechanismNotesTest(unittest.TestCase):
             self.assertIn("带宽 20%：", html)
             self.assertIn("最敏感的是 <code>denoise_step_s</code>", html)
             self.assertIn("首步与去噪在 GPU 上执行", html)
-            # 组成项不参与「最敏感」排名，只在括号里列出
+            # 排名只在主判据之间；组成项行已删除，不再出现拆解括号
             self.assertIn("主判据", html)
-            self.assertIn("仅供拆解，不参与排名", html)
-            # 单调性判定只看主判据（prefill_total + denoise），组成项不参与
+            self.assertNotIn("仅供拆解，不参与排名", html)
+            # 单调性判定只看主判据（合计 + denoise）
             self.assertIn("随档位升高均单调上升。", html)
 
     def test_prefill_total_reason_when_it_is_most_sensitive(self):
-        """prefill_total_s 成为最敏感指标时，原因走跨阶段口径。"""
+        """text_encode_plus_first_step_s 成为最敏感指标时，原因走跨阶段口径。"""
         with tempfile.TemporaryDirectory() as td:
             root = Path(td) / "stress_sweep_t2v_prefill"
             # 构造：denoise 几乎不变，prefill（te+fs）大幅上升 → prefill_total 最敏感
@@ -602,8 +600,8 @@ class MechanismNotesTest(unittest.TestCase):
                         ("baseline_0", "cpu_20", "gpu_20", "bandwidth_20")],
                        "t2v", "t2v_prefill_top", out)
             html = out.read_text(encoding="utf-8")
-            # 三档主判据里 prefill_total_s 都远超 denoise_step_s
-            self.assertIn("最敏感的是 <code>prefill_total_s</code>", html)
+            # 三档主判据里 text_encode_plus_first_step_s 都远超 denoise_step_s
+            self.assertIn("最敏感的是 <code>text_encode_plus_first_step_s</code>", html)
             # 带宽档走跨阶段口径
             self.assertIn("与 stressor 争用同一内存通道", html)
             # CPU / GPU 档走预填充跨 CPU+GPU 两阶段口径

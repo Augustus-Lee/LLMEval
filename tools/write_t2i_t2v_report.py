@@ -898,13 +898,13 @@ def _sorted_units(units: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
 
 
 def _t2i_metrics_table_html(units: List[Dict[str, Any]]) -> str:
-    """生图专属指标表：吞吐 / step 分位 / 冷热判据 / 清理策略 / 一致性二级判据。"""
+    """生图专属指标表：吞吐 / step 分位 / 冷热判据 / 清理策略（SSIM/PSNR 列已移除，数据层保留）。"""
     head = ("<tr><th>单元</th><th>张/小时</th><th>MP/小时</th>"
             "<th>step p50 中位 (s)</th><th>step p95 中位 (s)</th>"
             "<th>池化 p50 (s)</th><th>池化 p95 (s)</th>"
             "<th>first_step_ratio 中位</th><th>excess 均值 (s)</th><th>excess 最大 (s)</th>"
             "<th>first_image_ratio</th><th>tier_is_warm</th><th>model_load_s (s)</th>"
-            "<th>清理策略</th><th>SSIM</th><th>PSNR</th></tr>")
+            "<th>清理策略</th></tr>")
     rows = []
     for u in _sorted_units(units):
         m = u.get("t2i") or {}
@@ -925,14 +925,12 @@ def _t2i_metrics_table_html(units: List[Dict[str, Any]]) -> str:
             f"<td>{_f(_num(rs.get('first_image_ratio')), 3)}</td>"
             f"<td>{warm_txt}</td>"
             f"<td>{_f(_num(rs.get('model_load_s')), 3)}</td>"
-            f"<td>{_esc(m.get('image_cleanup') or 'N/A')}</td>"
-            f"<td>{_f(m.get('ssim_mean'), 4)}</td>"
-            f"<td>{_f(m.get('psnr_mean'), 2)}</td></tr>")
+            f"<td>{_esc(m.get('image_cleanup') or 'N/A')}</td></tr>")
     return ("<section>\n<h2>生图专属指标（吞吐 / step 分位 / 冷热判据）</h2>\n"
             "<p class=\"muted\">张/小时 = n_ok ÷ Σ end_to_end_s × 3600；MP/小时 = 张/小时 × 分辨率百万像素；"
             "step p50/p95 中位 = 逐张取分位后再取档内中位数；池化 = 合并各张 <code>denoise_step_s_list</code> 后取分位；"
             "<code>first_image_ratio</code> / <code>tier_is_warm</code> / <code>model_load_s</code> 来自 "
-            "<code>bench/run_summary.json</code>；SSIM / PSNR 缺字段时为 N/A（不补 0）。</p>\n"
+            "<code>bench/run_summary.json</code>。SSIM / PSNR 列已移除，均值仍保留在 metrics JSON 供追溯。</p>\n"
             f"<div class=\"table-wrap\"><table>{head}{''.join(rows)}</table></div>\n"
             "<div class=\"callout warn\"><b>注意：</b><code>model_load_s</code> 是 mmap 惰性加载的构造耗时，"
             "<b>不代表</b> 36 GB 权重的真实换入代价（真实代价摊到首图首步）；逐张 <code>is_warm</code> 与档级 "

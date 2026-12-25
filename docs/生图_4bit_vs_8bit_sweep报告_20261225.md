@@ -19,17 +19,17 @@
 
 | 文件 | 说明 |
 |---|---|
-| `results/Qwen-Image-4bit/report_t2i_4bit_20261224_195353_v3.html` | **4bit 轮 HTML v3（现行）**：主判据更名 `text_encode_plus_first_step_s`，删除组成项拆分图，新增「单张生成耗时 vs 档位」图（v2 留档） |
-| `results/Qwen-Image-4bit/report_t2i_4bit_20261224_195353_v3_metrics.json` | 4bit 汇总 metrics v3（组成项均值仍保留在 segments 供追溯） |
-| `results/Qwen-Image/report_t2i_8bit_20261224_101155_v3.html` | 8bit 轮 HTML v3（同口径） |
-| `results/Qwen-Image/report_t2i_8bit_20261224_101155_v3_metrics.json` | 8bit 汇总 metrics v3 |
-| 旧版 `report_t2i_*`（无 _v3 / _v2） | v1/v2 留档只读：v1 旧名 prefill_total_s + 组成项拆分图；v2 无单张耗时图 |
+| `results/Qwen-Image-4bit/report_t2i_4bit_20261224_195353_v4.html` | **4bit 轮 HTML v4（现行）**：主判据 `text_encode_plus_first_step_s`；无组成项拆分图；含「单张生成耗时 vs 档位」图；生图专属指标表已删 SSIM/PSNR 列（v1–v3 留档） |
+| `results/Qwen-Image-4bit/report_t2i_4bit_20261224_195353_v4_metrics.json` | 4bit 汇总 metrics v4（组成项与 ssim/psnr 均值仍保留在 JSON 供追溯） |
+| `results/Qwen-Image/report_t2i_8bit_20261224_101155_v4.html` | 8bit 轮 HTML v4（同口径） |
+| `results/Qwen-Image/report_t2i_8bit_20261224_101155_v4_metrics.json` | 8bit 汇总 metrics v4 |
+| 旧版 `report_t2i_*`（v1–v3） | 留档只读：v1 旧名 prefill_total_s + 组成项拆分图；v2 无单张耗时图；v3 含 SSIM/PSNR 列 |
 
 命令（远端 `~/LLMEval`，可复现）：
 ```bash
 python3 tools/write_t2i_t2v_report.py --root results/Qwen-Image-4bit/stress_sweep_t2i_20261224_195353 \
-  --out-html results/Qwen-Image-4bit/report_t2i_4bit_20261224_195353_v3.html \
-  --out-metrics results/Qwen-Image-4bit/report_t2i_4bit_20261224_195353_v3_metrics.json \
+  --out-html results/Qwen-Image-4bit/report_t2i_4bit_20261224_195353_v4.html \
+  --out-metrics results/Qwen-Image-4bit/report_t2i_4bit_20261224_195353_v4_metrics.json \
   --task t2i --powermetrics-file results/Qwen-Image-4bit/powermetrics_qwen_image.txt \
   --theoretical-bandwidth-gb-s 307
 # 8bit 轮同理，root/输出/powermetrics 换为 Qwen-Image 目录

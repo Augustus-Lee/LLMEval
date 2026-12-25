@@ -864,7 +864,7 @@ class T2iReportTest(unittest.TestCase):
         """内存观测（只记录、不拦截）与画面一致性（pixel_sha256 跨档）两节已从报告移除。
 
         数据层仍保留 mem_metrics / pixel_sha256（collect_unit 照常读取），只是不再渲染成章节；
-        生图专属指标表（含 SSIM / PSNR 列）不受影响。
+        生图专属指标表照常渲染，但 SSIM / PSNR 两列已移除（数据层 ssim_mean/psnr_mean 保留）。
         """
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
@@ -883,8 +883,10 @@ class T2iReportTest(unittest.TestCase):
             out = root / "report.html"
             build_html([base, cpu], "t2i", "t2i_20261221_000000", out, root=root)
             html = out.read_text(encoding="utf-8")
-            # 生图专属指标表照常出
+            # 生图专属指标表照常出；SSIM / PSNR 列已删除
             self.assertIn("生图专属指标", html)
+            self.assertNotIn("<th>SSIM</th>", html)
+            self.assertNotIn("<th>PSNR</th>", html)
             self.assertIn("baseline_0", html)
             self.assertIn("cpu_20", html)
             # 两节已删除：标题与像素指纹都不再出现在 HTML

@@ -903,14 +903,12 @@ def _t2i_metrics_table_html(units: List[Dict[str, Any]], root: Optional[Path] = 
             "<th>step p50 中位 (s)</th><th>step p95 中位 (s)</th>"
             "<th>池化 p50 (s)</th><th>池化 p95 (s)</th>"
             "<th>first_step_ratio 中位</th><th>excess 均值 (s)</th><th>excess 最大 (s)</th>"
-            "<th>first_image_ratio</th><th>tier_is_warm</th><th>model_load_s (s)</th>"
+            "<th>first_image_ratio</th><th>model_load_s (s)</th>"
             "<th>清理策略</th></tr>")
     rows = []
     for u in _sorted_units(units):
         m = u.get("t2i") or {}
         rs = u.get("run_summary") or {}
-        warm = rs.get("tier_is_warm")
-        warm_txt = "是" if warm is True else ("否" if warm is False else "N/A")
         rows.append(
             f"<tr><td>{_esc(u['name'])}</td>"
             f"<td>{_f(m.get('images_per_hour'), 2)}</td>"
@@ -923,11 +921,10 @@ def _t2i_metrics_table_html(units: List[Dict[str, Any]], root: Optional[Path] = 
             f"<td>{_f(m.get('excess_mean_s'), 2)}</td>"
             f"<td>{_f(m.get('excess_max_s'), 2)}</td>"
             f"<td>{_f(_num(rs.get('first_image_ratio')), 3)}</td>"
-            f"<td>{warm_txt}</td>"
             f"<td>{_f(_num(rs.get('model_load_s')), 3)}</td>"
             f"<td>{_esc(m.get('image_cleanup') or 'N/A')}</td></tr>")
-    # 注意 callout 全部由本轮数据实算：权重体积（env.json 文件清单求和）、
-    # 口径（run_summary 的 resolution/steps）、冷热矛盾实例（档级 tier_is_warm vs 逐张 is_warm）。
+    # 注意 callout 由本轮数据实算：权重体积（env.json 文件清单求和）。
+    # tier_is_warm 列与冷热矛盾提示已移除（字段仍在 metrics JSON run_summary 供追溯）。
     size_txt = ""
     if root is not None:
         env = load_env(root)
@@ -935,29 +932,15 @@ def _t2i_metrics_table_html(units: List[Dict[str, Any]], root: Optional[Path] = 
         total = sum(float(f["size_bytes"]) for f in files
                     if f.get("exists") and _finite(_num(f.get("size_bytes"))))
         size_txt = f" {total / 1073741824:.0f} GB" if total > 0 else ""
-    rs0 = (units[0].get("run_summary") or {}) if units else {}
-    res = rs0.get("resolution") or "N/A"
-    steps = rs0.get("steps")
-    spec_txt = f"{res}/{steps} 步" if steps else str(res)
-    contra = ""
-    for u in units:
-        w = u.get("warm") or {}
-        rs = u.get("run_summary") or {}
-        n_ok = u.get("n_ok") or 0
-        if rs.get("tier_is_warm") is True and n_ok > 0 and (w.get("n_warm") or 0) == 0:
-            contra = (f"（本轮实例 {spec_txt}：{_esc(u['name'])} 档级 true、"
-                      f"逐张 0/{n_ok}）")
-            break
     return ("<section>\n<h2>生图专属指标（吞吐 / step 分位 / 冷热判据）</h2>\n"
             "<p class=\"muted\">张/小时 = n_ok ÷ Σ end_to_end_s × 3600；MP/小时 = 张/小时 × 分辨率百万像素；"
             "step p50/p95 中位 = 逐张取分位后再取档内中位数；池化 = 合并各张 <code>denoise_step_s_list</code> 后取分位；"
-            "<code>first_image_ratio</code> / <code>tier_is_warm</code> / <code>model_load_s</code> 来自 "
+            "<code>first_image_ratio</code> / <code>model_load_s</code> 来自 "
             "<code>bench/run_summary.json</code>。SSIM / PSNR 列已移除，均值仍保留在 metrics JSON 供追溯。</p>\n"
             f"<div class=\"table-wrap\"><table>{head}{''.join(rows)}</table></div>\n"
             "<div class=\"callout warn\"><b>注意：</b><code>model_load_s</code> 是 mmap 惰性加载的构造耗时，"
-            f"<b>不代表</b>{size_txt or '全量'} 权重的真实换入代价（真实代价摊到首图首步与逐图首步）；"
-            f"逐张 <code>is_warm</code> 与档级 <code>tier_is_warm</code> 可能互相矛盾{contra}，"
-            "两者都只作标注，不拦截。</div>\n"
+            f"<b>不代表</b>{size_txt or '全量'} 权重的真实换入代价（真实代价摊到首图首步与逐图首步）。"
+            "tier_is_warm 列已移除，字段仍保留在 metrics JSON 供追溯。</div>\n"
             "</section>\n")
 
 

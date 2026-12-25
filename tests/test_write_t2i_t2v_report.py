@@ -891,6 +891,8 @@ class T2iReportTest(unittest.TestCase):
             self.assertNotIn("36 GB", html)
             self.assertNotIn("1024²/30 步", html)
             self.assertNotIn("0/10", html)
+            # tier_is_warm 列已删除（数据层 run_summary 保留）
+            self.assertNotIn("<th>tier_is_warm</th>", html)
             self.assertIn("baseline_0", html)
             self.assertIn("cpu_20", html)
             # 两节已删除：标题与像素指纹都不再出现在 HTML

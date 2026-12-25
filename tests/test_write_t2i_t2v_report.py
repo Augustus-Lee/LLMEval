@@ -901,6 +901,27 @@ class T2iReportTest(unittest.TestCase):
             self.assertNotIn("<svg", t2i_block)
             self.assertGreaterEqual(html.count('<svg class="chart-svg"'), 1)
 
+    def test_t2i_bottleneck_ranking_note(self):
+        """t2i 结论节输出瓶颈排序（数据驱动）；t2v 不输出。"""
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            base = self._unit(root, "baseline_0", [_t2i_row("a", 300.0, 10.0, 12.0, 1.2, 0.5)])
+            cpu = self._unit(root, "cpu_80", [_t2i_row("a", 324.0, 10.8, 13.0, 1.2, 0.5)])
+            gpu = self._unit(root, "gpu_80", [_t2i_row("a", 375.0, 12.5, 15.0, 1.2, 0.5)])
+            bw = self._unit(root, "bandwidth_80", [_t2i_row("a", 450.0, 15.0, 18.0, 1.2, 0.5)])
+            out = root / "report.html"
+            build_html([base, cpu, gpu, bw], "t2i", "t2i_test", out)
+            html = out.read_text(encoding="utf-8")
+            self.assertIn("瓶颈排序（按最高档去噪步 p50 相对 baseline）：", html)
+            self.assertIn("带宽（80% 档步耗时 +50%） &gt; GPU（80% 档步耗时 +25%） &gt; CPU（80% 档步耗时 +8%）", html)
+            self.assertIn("瓶颈在统一内存带宽而非算力", html)
+            self.assertIn("应视为上界", html)
+            self.assertLess(html.index("六、结论与注意事项"), html.index("瓶颈排序"))
+            # t2v 无此结论
+            out2 = root / "report_t2v.html"
+            build_html([base, cpu, gpu, bw], "t2v", "t2v_test", out2)
+            self.assertNotIn("瓶颈排序", out2.read_text(encoding="utf-8"))
+
     def test_mem_metrics_absent_keeps_old_reports_unchanged(self):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)

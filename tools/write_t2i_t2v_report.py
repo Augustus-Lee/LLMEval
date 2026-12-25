@@ -1258,6 +1258,33 @@ def build_html(units: List[Dict[str, Any]], task: str, run_id: str, out_html: Pa
         "对于 Apple Silicon 统一内存架构，CPU 和 GPU 的内存访问竞争具有跨计算阶段的影响。</b>")
     enc_concl_note = _callout("info", "文本编码在 CPU 上执行：", enc_txt)
 
+    # (9) 瓶颈排序精简结论（t2i 专属；百分比由本轮 step p50 中位实算，缺数据不输出）
+    bottleneck_note = ""
+    if task == "t2i" and base_unit is not None:
+        def _step_p50(u):
+            return (u.get("t2i") or {}).get("step_p50_median_s")
+        b = _step_p50(base_unit)
+        if _finite(b) and float(b) > 0:
+            rels = {}
+            for r in ("bandwidth", "gpu", "cpu"):
+                us = by_res[r]
+                if not us:
+                    continue
+                top = max(us, key=lambda u: u["tier"])
+                v = _step_p50(top)
+                if _finite(v):
+                    rels[r] = (top["tier"], (float(v) / float(b) - 1.0) * 100.0)
+            if rels:
+                order_txt = " &gt; ".join(
+                    f"{RESOURCE_LABEL[r]}（{t:g}% 档步耗时 {p:+.0f}%）"
+                    for r, (t, p) in sorted(rels.items(), key=lambda kv: kv[1][1], reverse=True))
+                bottleneck_note = _callout(
+                    "info", "瓶颈排序（按最高档去噪步 p50 相对 baseline）：",
+                    f"<b>{order_txt}</b>。batch=1 去噪每步全量流读权重、算术强度低，"
+                    "<b>瓶颈在统一内存带宽而非算力</b>：带宽 stressor 直接抢占该通道；"
+                    "GPU 纯算力内核只抢时间片；CPU 与 GPU 去噪异步且预留 2 核，影响最小。"
+                    "换页 I/O 同走内存通道，带宽档劣化应视为上界。")
+
     sens_metrics = (("text_encode_plus_first_step_s", "文本编码+首步总量（主判据）"),
                     ("denoise_step_s", "去噪单步"))
 
@@ -1418,6 +1445,7 @@ def build_html(units: List[Dict[str, Any]], task: str, run_id: str, out_html: Pa
 
 {t2i_html}{recheck_html}<section>
 <h2>六、结论与注意事项</h2>
+{bottleneck_note}
 {cross_stage_note}
 {enc_concl_note}
 <div class="callout info"><b>样本量限制：</b>本轮共 {total} 题（{len(units)} 档位单元），单并发 batch=1；档位结论以端到端耗时趋势与分段计时为主。</div>

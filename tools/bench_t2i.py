@@ -25,6 +25,7 @@
 from __future__ import annotations
 
 import argparse
+import base64
 import gc
 import hashlib
 import json
@@ -34,6 +35,8 @@ import platform
 import resource
 import sys
 import time
+import urllib.error
+import urllib.request
 
 _QUANT_MAP = {"4bit": 4, "8bit": 8, "none": None}
 _BYTES_PER_GIB = 1024 ** 3
@@ -572,6 +575,14 @@ def run_one(pipe, item, out_dir: str, width: int, height: int, steps: int, spec=
         rec["output_path"] = img_path
         rec["output_sha256"] = _sha256_file(img_path)
         rec["pixel_sha256"] = _pixel_sha256(image)
+        # 常驻服务模式：像素指纹 / 峰值 RSS 在服务端进程测（客户端算不了 / 测的不是模型进程）
+        if getattr(pipe, "last_pixel_sha256", None):
+            rec["pixel_sha256"] = pipe.last_pixel_sha256
+        if getattr(pipe, "last_peak_rss_gb", None) is not None:
+            rec["peak_rss_gb"] = pipe.last_peak_rss_gb
+        if getattr(pipe, "server_url", None):
+            rec["runtime"] = "mflux-resident"
+            rec["server_url"] = pipe.server_url
 
         metrics = dict(getattr(pipe, "last_metrics", None) or {})
         for key in ("text_encode_s", "first_step_s", "denoise_step_s", "denoise_step_s_list",
@@ -607,6 +618,147 @@ def run_one(pipe, item, out_dir: str, width: int, height: int, steps: int, spec=
                 pass
         rec["peak_rss_gb"] = _peak_rss_gb()
     return rec
+
+
+
+# ---------------------------------------------------------------------------
+# 常驻服务模式（方案 A：tools/mflux_server.py 常驻 + 本脚本瘦客户端）
+# ---------------------------------------------------------------------------
+
+_SERVER_TIMEOUT_S = 3600.0  # 单张同步生成上限（80% 带宽档单张 <10min，留足余量）
+
+
+def _server_http(url: str, payload=None, timeout: float = 30.0):
+    """最小 HTTP/JSON 客户端（标准库，无第三方依赖）。非 2xx 抛 ServerHttpError。"""
+    if payload is None:
+        req = urllib.request.Request(url)
+    else:
+        req = urllib.request.Request(
+            url, data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+            headers={"Content-Type": "application/json"})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return json.loads(r.read().decode("utf-8"))
+    except urllib.error.HTTPError as e:
+        body = None
+        try:
+            body = json.loads(e.read().decode("utf-8"))
+        except Exception:  # noqa: BLE001
+            pass
+        raise ServerHttpError(e.code, (body or {}).get("error") or str(e),
+                              interrupted=bool((body or {}).get("interrupted"))) from e
+
+
+class ServerHttpError(RuntimeError):
+    def __init__(self, status, message, interrupted=False):
+        super().__init__(f"HTTP {status}: {message}")
+        self.status = status
+        self.interrupted = interrupted
+
+
+class _ServerImage:
+    """服务端回传的 PNG 字节包装：接口对齐 mflux GeneratedImage（save / .image.tobytes）。"""
+
+    def __init__(self, png_bytes: bytes, pixel_sha256):
+        self._png = png_bytes
+        self._pixel_sha256 = pixel_sha256
+        self.image = self  # _pixel_sha256() 走 .image.tobytes()
+
+    def save(self, path, overwrite=False):
+        mode = "wb" if overwrite else "xb"
+        with open(path, mode) as f:
+            f.write(self._png)
+
+    def tobytes(self):
+        # 像素指纹在服务端算（客户端无 PIL 依赖）；这里返回哨兵让上层用服务端值覆盖
+        return None
+
+
+def check_server_fingerprint(health: dict, args) -> list:
+    """客户端参数 vs 服务端指纹逐项比对，返回不一致项列表（空 = 通过）。
+
+    比对字段：model_path / quant / resolution / steps / guidance / scheduler /
+    negative_prompt。防止「连到别的模型 / 别的服务」污染整轮数据。
+    """
+    params = (health or {}).get("params") or {}
+    w, h = _parse_resolution(args.resolution)
+    expect = {
+        "model_path": args.model_path,
+        "quant": args.quant,
+        "resolution": f"{w}x{h}",
+        "steps": int(args.steps),
+        "guidance": float(args.guidance),
+        "scheduler": args.scheduler,
+        "negative_prompt": args.negative_prompt,
+    }
+    mismatches = []
+    for key, want in expect.items():
+        got = params.get(key)
+        if key == "guidance":
+            ok = _finite(got) and abs(float(got) - want) < 1e-9
+        elif key == "negative_prompt":
+            ok = got == want
+        else:
+            ok = got == want
+        if not ok:
+            mismatches.append(f"{key}: client={want!r} server={got!r}")
+    return mismatches
+
+
+class ServerPipe:
+    """瘦客户端 pipe：接口对齐 MfluxPipe（generate/last_metrics/cleanup/bits...）。
+
+    * ``load()`` 不加载权重：GET /health 校验指纹，返回服务端历史 load_s（记录用）；
+    * ``generate()`` POST /generate，PNG 落内存、分段计时取服务端 hooks（语义同进程内）；
+    * ``cleanup()`` 不在客户端做任何事（gc / mx.clear_cache 由服务端按 image_cleanup 执行）；
+    * ``reset_prompt_cache()`` POST /reset_cache：常驻后缓存跨档存活，每档开始必须清。
+    """
+
+    def __init__(self, server_url, args):
+        self.server_url = server_url.rstrip("/")
+        self._args = args
+        self.bits = None
+        self.missing_hooks = []
+        self.timing_source = "none"
+        self.last_metrics = {}
+        self.health = None
+        self.server_load_s = None
+        self.last_pixel_sha256 = None
+        self.last_peak_rss_gb = None
+        self.reset_cache_result = None
+
+    def load(self) -> float:
+        self.health = _server_http(self.server_url + "/health", timeout=15.0)
+        if not self.health.get("ok"):
+            raise RuntimeError(f"server 未就绪: {self.health.get('error')}")
+        mismatches = check_server_fingerprint(self.health, self._args)
+        if mismatches:
+            raise RuntimeError("server 参数指纹不一致（拒绝开跑）: " + "; ".join(mismatches))
+        self.bits = self.health.get("quantization_bits")
+        self.missing_hooks = list(self.health.get("missing_hooks") or [])
+        self.timing_source = self.health.get("timing_source") or "none"
+        self.server_load_s = self.health.get("model_load_s")
+        return 0.0  # 客户端不加载权重；服务端历史 load_s 记在 run_summary.server 里
+
+    def reset_prompt_cache(self):
+        self.reset_cache_result = _server_http(
+            self.server_url + "/reset_cache", payload={}, timeout=30.0)
+        return self.reset_cache_result
+
+    def generate(self, prompt: str, seed: int):
+        resp = _server_http(self.server_url + "/generate", payload={
+            "prompt": str(prompt), "seed": int(seed),
+            "image_cleanup": self._args.image_cleanup,
+        }, timeout=_SERVER_TIMEOUT_S)
+        png = base64.b64decode(resp.get("png_b64") or "")
+        self.last_metrics = dict(resp.get("metrics") or {})
+        self.last_pixel_sha256 = resp.get("pixel_sha256")
+        self.last_peak_rss_gb = resp.get("peak_rss_gb")
+        return _ServerImage(png, self.last_pixel_sha256)
+
+    def cleanup(self, mode: str = "gc-cache"):
+        # 清理在服务端 generate finally 里做；客户端无事可做（保留接口兼容 run_one）
+        return
 
 
 _WARMUP_PROMPT_POOL = (_DEFAULT_WARMUP_PROMPT, _DEFAULT_WARMUP_PROMPT_2)
@@ -703,6 +855,13 @@ def main(argv=None) -> int:
                    help="每张后的清理：gc-cache=gc+mx.clear_cache()（默认）；gc=只 gc；none=不清理")
     p.add_argument("--out", required=True)
     p.add_argument("--live-counters-file", default=None)
+    p.add_argument("--server-url", default=None,
+                   help="常驻 mflux 服务地址（http://127.0.0.1:18092）。指定后本进程不加载权重，"
+                        "生成走 HTTP；参数指纹与服务端不一致直接拒绝开跑")
+    p.add_argument("--reset-prompt-cache", default="auto", choices=["auto", "always", "never"],
+                   help="档前清服务端 prompt_cache：auto/always=常驻模式每档开始清一次"
+                        "（缓存键不含 seed、跨档存活，不清则第 2 档起 text_encode_s≈0）；"
+                        "never=不清（仅调试）。进程内模式无此问题，忽略")
     p.add_argument("--dry-run", action="store_true")
     args = p.parse_args(argv)
 
@@ -755,25 +914,47 @@ def main(argv=None) -> int:
               "text_encode_s 失真。预热 prompt 必须与清单题不重叠。", file=sys.stderr)
         return 1
 
-    mflux = _import_mflux()
-    if mflux is None:
-        print("[bench_t2i] mflux 不可用（需在 ~/mflux-bench-venv 运行）", file=sys.stderr)
-        return 1
-
-    quantize = _QUANT_MAP[args.quant]
+    resident = bool(args.server_url)
     load_started = time.time()
-    try:
-        pipe = MfluxPipe(mflux, quantize, width, height, args.steps,
-                         model_path=args.model_path, guidance=float(args.guidance),
-                         scheduler=args.scheduler, negative_prompt=args.negative_prompt)
-        load_s = pipe.load()
-    except Exception as e:  # noqa: BLE001
-        print(f"[bench_t2i] 模型加载失败: {e}", file=sys.stderr)
-        summary = _summary_base(args, width, height)
-        summary["error"] = f"model_load_failed: {e}"
-        _write_json(os.path.join(args.out, "run_summary.json"), summary)
-        return 1
+    if resident:
+        pipe = ServerPipe(args.server_url, args)
+        try:
+            load_s = pipe.load()
+        except Exception as e:  # noqa: BLE001
+            print(f"[bench_t2i] 常驻服务不可用/指纹不一致: {e}", file=sys.stderr)
+            summary = _summary_base(args, width, height)
+            summary["error"] = f"server_unavailable: {e}"
+            summary["server"] = {"url": args.server_url, "health": pipe.health}
+            _write_json(os.path.join(args.out, "run_summary.json"), summary)
+            return 1
+    else:
+        mflux = _import_mflux()
+        if mflux is None:
+            print("[bench_t2i] mflux 不可用（需在 ~/mflux-bench-venv 运行）", file=sys.stderr)
+            return 1
+        quantize = _QUANT_MAP[args.quant]
+        try:
+            pipe = MfluxPipe(mflux, quantize, width, height, args.steps,
+                             model_path=args.model_path, guidance=float(args.guidance),
+                             scheduler=args.scheduler, negative_prompt=args.negative_prompt)
+            load_s = pipe.load()
+        except Exception as e:  # noqa: BLE001
+            print(f"[bench_t2i] 模型加载失败: {e}", file=sys.stderr)
+            summary = _summary_base(args, width, height)
+            summary["error"] = f"model_load_failed: {e}"
+            _write_json(os.path.join(args.out, "run_summary.json"), summary)
+            return 1
     load_ended = time.time()
+
+    # 常驻模式：档前清 prompt_cache（等价于旧口径「每档新进程天然空缓存」）
+    cache_reset = None
+    if resident and args.reset_prompt_cache in ("auto", "always"):
+        try:
+            cache_reset = pipe.reset_prompt_cache()
+        except Exception as e:  # noqa: BLE001
+            print(f"[bench_t2i] WARN: reset_prompt_cache 失败: {e}（继续，"
+                  "prompt_cache_hit 字段仍会标注命中）", file=sys.stderr)
+            cache_reset = {"error": str(e)}
 
     spec_base = {
         "model_path": args.model_path,
@@ -790,9 +971,13 @@ def main(argv=None) -> int:
         "mlx_version": _pkg_version("mlx"),
         "machine": platform.node() or None,
         "macos_version": platform.mac_ver()[0] or None,
-        "text_encoder_precision": _text_encoder_precision(),
+        "text_encoder_precision": (_text_encoder_precision() if not resident
+                                   else (pipe.health or {}).get("text_encoder_precision")),
         "model_load_s": round(load_s, 3),
+        "runtime_mode": "resident" if resident else "in_process",
     }
+    if resident:
+        spec_base["server_url"] = args.server_url
 
     # ---- 预热图（不计分、不进 workload.jsonl）------------------------------
     warmup_e2e = None
@@ -855,7 +1040,25 @@ def main(argv=None) -> int:
         "n_ok": ok,
         "timing_source": getattr(pipe, "timing_source", None),
         "missing_hooks": list(getattr(pipe, "missing_hooks", []) or []),
+        "runtime_mode": "resident" if resident else "in_process",
+        "prompt_cache_reset": cache_reset,
     })
+    if resident:
+        h = pipe.health or {}
+        summary["server"] = {
+            "url": args.server_url,
+            "pid": h.get("pid"),
+            "model_load_s": h.get("model_load_s"),
+            "model_load_started_at_epoch": h.get("model_load_started_at_epoch"),
+            "model_load_ended_at_epoch": h.get("model_load_ended_at_epoch"),
+            "started_at_epoch": h.get("started_at_epoch"),
+            "runtime_version": h.get("runtime_version"),
+            "mlx_version": h.get("mlx_version"),
+            "machine": h.get("machine"),
+            "protocol": h.get("protocol"),
+        }
+        # 常驻模式：客户端进程 load_s≈0，模型加载耗时以服务端为准（单列，不混入 e2e）
+        summary["model_load_s_server"] = h.get("model_load_s")
     _write_json(os.path.join(args.out, "run_summary.json"), summary)
 
     print(f"[bench_t2i] done n={len(items)} ok={ok} first_image_ratio={ratio} "

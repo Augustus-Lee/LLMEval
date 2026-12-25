@@ -138,6 +138,10 @@ if argv and argv[0] == "-c":
         os.execv(__PYTHON_REPR__, [__PYTHON_REPR__, "-c", argv[1]] + argv[2:])
     sys.exit(0)
 
+if argv and argv[0].endswith("mflux_server.py"):
+    # 常驻服务替身：真跑（真 HTTP，标准库），不依赖 mflux
+    os.execv(__PYTHON_REPR__, [__PYTHON_REPR__] + argv)
+
 if argv and argv[0].endswith("bench_t2i.py"):
     if "--dry-run" in argv:
         sys.exit(0)
@@ -298,7 +302,8 @@ class TestT2iSweep(unittest.TestCase):
         self.assertTrue(o["--manifest"].endswith("results/t2i_fixed6_v2.jsonl"), o["--manifest"])
 
     def test_no_sweep_level_prewarm_dir(self):
-        # mflux 每档新进程 → 预热图由 bench 在档内出；sweep 不得再有 prewarm 阶段
+        # in_process（默认旧口径）：mflux 每档新进程 → 预热图由 bench 在档内出；
+        # sweep 不得有 prewarm 阶段（resident 模式的 sweep 级预热条另有测试）
         r = self._run()
         self.assertEqual(r.returncode, 0, r.stderr)
         for argv in self._bench_calls():
@@ -409,6 +414,182 @@ class TestT2iSweep(unittest.TestCase):
         self.assertNotIn("killall", text)
         self.assertNotIn('kill -TERM "$bench_pid"', text)
         self.assertNotIn('kill -KILL "$bench_pid"', text)
+
+
+class _T2iSweepResidentMixin:
+    """RUNTIME_MODE=resident（方案 A）：常驻服务生命周期 / prewarm / 客户端参数 / 门禁默认。
+
+    复用 TestT2iSweep 的假 PY 装置；服务用「假 mflux_server.py」替身（真 HTTP，标准库），
+    由 FAKE_SERVER_FILE 注入。不依赖 mflux / MLX。
+    注意：用 Mixin 而非继承 TestT2iSweep，避免把 in_process 用例重复跑一遍。
+    """
+
+    def _env(self, **over):
+        env = super()._env(**over)
+        env["RUNTIME_MODE"] = "resident"
+        env["FAKE_SERVER_FILE"] = str(self._fake_server())
+        env["FAKE_SERVER_LOG"] = str(self.tmp / "fake_server_requests.jsonl")
+        env["SERVER_START_TIMEOUT_S"] = "30"
+        # 随机空闲端口：避免与真实服务/并行测试撞端口
+        import socket
+        with socket.socket() as sk:
+            sk.bind(("127.0.0.1", 0))
+            env["SERVER_PORT"] = str(sk.getsockname()[1])
+        env.setdefault("PREWARM", "0")   # 多数测试聚焦档位行为；prewarm 专项测试显式开
+        return env
+
+    def _fake_server(self):
+        """真 HTTP 假服务：/health 指纹与 sweep 参数一致；记录请求供断言。"""
+        path = self.tmp / "fake_mflux_server.py"
+        if path.exists():
+            return path
+        path.write_text(_FAKE_SERVER.replace("__PYTHON__", sys.executable), encoding="utf-8")
+        return path
+
+    def _server_requests(self):
+        log = self.tmp / "fake_server_requests.jsonl"
+        if not log.exists():
+            return []
+        return [json.loads(x) for x in log.read_text(encoding="utf-8").splitlines() if x.strip()]
+
+    # ---- 服务生命周期 ------------------------------------------------------
+
+    def test_server_started_once_and_bench_gets_server_url(self):
+        r = self._run(SWEEP_MODE="full")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        starts = [a for a in self._calls() if a and a[0].endswith("mflux_server.py")]
+        self.assertEqual(len(starts), 1, "服务只能启动一次（常驻）")
+        o = self._opts(starts[0])
+        self.assertEqual(o["--model-path"], str(self.model))
+        self.assertEqual(o["--quant"], "8bit")
+        self.assertEqual(o["--steps"], "20")
+        self.assertEqual(o["--host"], "127.0.0.1")
+        calls = self._bench_calls()
+        self.assertEqual(len(calls), 13)
+        for argv in calls:
+            opts = self._opts(argv)
+            self.assertIn("--server-url", opts)
+            self.assertTrue(opts["--server-url"].startswith("http://127.0.0.1:"))
+        self.assertIn("units_ok=13", self._run_log())
+
+    def test_server_stopped_via_shutdown_after_sweep(self):
+        r = self._run()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        paths = [q["path"] for q in self._server_requests()]
+        self.assertIn("/shutdown", paths)
+        self.assertIn("[server] 停止常驻服务", self._run_log())
+
+    def test_prewarm_runs_same_params_before_tiers(self):
+        r = self._run(PREWARM="1")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        calls = self._bench_calls()
+        self.assertEqual(len(calls), 2)   # prewarm + baseline_0
+        pw = self._opts(calls[0])
+        unit = self._opts(calls[1])
+        self.assertIn("/prewarm/bench", pw["--out"])
+        # 完全同参（除输出路径 / counters）
+        for key in ("--model-path", "--quant", "--resolution", "--steps", "--guidance",
+                    "--scheduler", "--negative-prompt", "--batch-size", "--warmup"):
+            self.assertEqual(pw[key], unit[key], key)
+        self.assertIn("[prewarm] ok", self._run_log())
+
+    def test_gate_default_relaxed_to_12_in_resident(self):
+        r = self._run()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        m = json.loads((self._out_dir() / "baseline_0" / "mem_metrics.json")
+                       .read_text(encoding="utf-8"))
+        self.assertEqual(m["gate"]["min_avail_gib"], 12)
+
+    def test_gate_explicit_env_still_wins(self):
+        r = self._run(GATE_MIN_AVAIL_GIB="20")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        m = json.loads((self._out_dir() / "baseline_0" / "mem_metrics.json")
+                       .read_text(encoding="utf-8"))
+        self.assertEqual(m["gate"]["min_avail_gib"], 20)
+
+    def test_env_json_records_runtime_mode_and_server(self):
+        r = self._run()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        env = json.loads((self._out_dir() / "env.json").read_text(encoding="utf-8"))
+        self.assertEqual(env["params"]["runtime_mode"], "resident")
+        self.assertTrue(env["params"]["server_url"].startswith("http://127.0.0.1:"))
+
+    def test_watchdog_interrupt_opt_in_posts_interrupt(self):
+        r = self._run(WATCHDOG_AVAIL_GIB="999999", WATCHDOG_HOLD_S="0", WATCHDOG_POLL_S="1",
+                      FAKE_BENCH_SLEEP="15", RESIDENT_WATCHDOG_INTERRUPT="1")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        unit = self._out_dir() / "baseline_0"
+        self.assertTrue((unit / "watchdog.interrupt_sent").exists())
+        self.assertIn("/interrupt", [q["path"] for q in self._server_requests()])
+
+    def test_watchdog_default_does_not_interrupt(self):
+        r = self._run(WATCHDOG_AVAIL_GIB="999999", WATCHDOG_HOLD_S="0", WATCHDOG_POLL_S="1",
+                      FAKE_BENCH_SLEEP="15")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        unit = self._out_dir() / "baseline_0"
+        self.assertFalse((unit / "watchdog.interrupt_sent").exists())
+        self.assertNotIn("/interrupt", [q["path"] for q in self._server_requests()])
+
+
+class TestT2iSweepResident(_T2iSweepResidentMixin, TestT2iSweep):
+    pass
+
+
+_FAKE_SERVER = r"""#!__PYTHON__
+# 假 mflux_server：真 HTTP（标准库），/health 指纹取自启动参数；请求记录到 FAKE_SERVER_LOG。
+import json, os, sys, threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+argv = sys.argv[1:]
+def opt(name, default=None):
+    return argv[argv.index(name) + 1] if name in argv else default
+
+log = os.environ.get("FAKE_SERVER_LOG") or os.path.join(os.environ.get("TMPDIR", "/tmp"), "fake_server_requests.jsonl")
+port = int(opt("--port", "18092"))
+params = {"model_path": opt("--model-path"), "quant": opt("--quant"),
+          "resolution": opt("--resolution"), "steps": int(opt("--steps", "20")),
+          "guidance": float(opt("--guidance", "4.0")), "scheduler": opt("--scheduler"),
+          "negative_prompt": opt("--negative-prompt", " ")}
+
+class H(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    def log_message(self, *a): pass
+    def _send(self, code, payload):
+        body = json.dumps(payload).encode()
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+    def _record(self):
+        with open(log, "a", encoding="utf-8") as f:
+            f.write(json.dumps({"path": self.path, "method": self.command}) + "\n")
+    def do_GET(self):
+        self._record()
+        if self.path == "/health":
+            self._send(200, {"ok": True, "params": params, "pid": os.getpid(),
+                             "protocol": 1, "model_load_s": 0.1})
+        else:
+            self._send(404, {"error": "nf"})
+    def do_POST(self):
+        self._record()
+        n = int(self.headers.get("Content-Length") or 0)
+        if n: self.rfile.read(n)
+        if self.path == "/shutdown":
+            self._send(200, {"shutting_down": True})
+            threading.Thread(target=httpd.shutdown, daemon=True).start()
+        elif self.path == "/interrupt":
+            self._send(200, {"interrupted": True})
+        else:
+            self._send(200, {})
+
+httpd = ThreadingHTTPServer(("127.0.0.1", port), H)
+pid_file = opt("--pid-file")
+if pid_file:
+    with open(pid_file, "w") as f: f.write(str(os.getpid()) + "\n")
+print("fake server ready", flush=True)
+httpd.serve_forever(poll_interval=0.1)
+"""
 
 
 class TestSnapshotT2iEnv(unittest.TestCase):

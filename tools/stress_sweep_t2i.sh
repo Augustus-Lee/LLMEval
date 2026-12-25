@@ -21,12 +21,18 @@
 # 口径（2026-12-21 定）：1024×1024 / **20 步** / guidance 4.0 / linear / negative " " / DiT 8bit / batch=1；
 #   固定 **6 题**（每评测集 2 条）。性能测试不评画质，20 步 + 6 题把 13 档从 ≈15.7 h 压到 ≈7.2 h；
 #   与 30 步 / 10 题的旧数据**不可混比**（旧数据见 ~/t2i_smoke/out，标为口径 A）。
-# 冷热口径（与生视频不同）：mflux 是进程内模型，**每档新起进程 → 每档必然冷启动**，
-# 所以没有 sweep 级预热条；每档由 bench 自己出 WARMUP 张预热图（不计入统计），再跑 10 张计分图。
+# 冷热口径（RUNTIME_MODE 两种，默认 in_process 保持旧口径）：
+#   in_process：mflux 进程内模型，**每档新起进程 → 每档必然冷启动**；没有 sweep 级预热条，
+#     每档由 bench 自己出 WARMUP 张预热图（不计入统计）再跑计分图。
+#   resident（方案 A，docs/Qwen-Image_常驻mflux改造方案.md）：本脚本启动常驻 mflux_server
+#     （加载一次权重，仅 127.0.0.1），sweep 级 prewarm 1 条完全同参（落 $OUT/prewarm/，
+#     不计档位），13 档 bench 走 --server-url 瘦客户端。每档开始清服务端 prompt_cache
+#     （缓存键不含 seed、跨档存活，不清则第 2 档起 text_encode_s≈0）。
+#     与 in_process 历史数据**不可混比**（冷启动翻腾被消除，Δswapins/excess 系统性下降）。
 # 档级是否真的进入稳态由 bench 的 run_summary.json（first_image_ratio / tier_is_warm）判定。
 # 本轮不做末尾 baseline 复测。
 #
-# 内存观测（2026-12-21 决定：**只记录、不拦截**）：
+# 内存观测（2026-12-21 决定：**默认只记录、不拦截**；resident 模式可选看门狗中止）：
 #   档前采样（available / wired 是否达门槛）→ 档内观测（available 是否持续低于阈值）→
 #   档后指标（Δswapins / excess 均值与最大值）→ 全部写进 run.log 与 <unit>/mem_metrics.json。
 #   **不跳档、不杀 bench、不保留 contaminated_ 现场、不重跑**；报告阶段据此标注，但不跳过任何档位。
@@ -94,8 +100,26 @@ STOP_SETTLE_S="${STOP_SETTLE_S:-2}"           # 停 monitor/stressor 后等待
 HASH_WEIGHTS="${HASH_WEIGHTS:-0}"          # 1 = env.json 里对权重算 sha256（慢）
 SWEEP_MODE="${SWEEP_MODE:-full}"
 
+# ---------------- 常驻服务模式（方案 A：RUNTIME_MODE=resident）----------------
+RUNTIME_MODE="${RUNTIME_MODE:-in_process}"   # in_process（旧口径）/ resident（常驻 server）
+SERVER_PORT="${SERVER_PORT:-18092}"
+SERVER_URL="${SERVER_URL:-http://127.0.0.1:$SERVER_PORT}"
+SERVER_START_TIMEOUT_S="${SERVER_START_TIMEOUT_S:-600}"  # 等服务加载权重就绪的上限
+PREWARM="${PREWARM:-1}"                      # resident：sweep 级预热条（完全同参，不计档位）
+RESIDENT_WATCHDOG_INTERRUPT="${RESIDENT_WATCHDOG_INTERRUPT:-0}"  # 1 = 看门狗 POST /interrupt 中止当前张
+case "$RUNTIME_MODE" in
+  in_process|resident) : ;;
+  *) echo "[sweep] ERROR: RUNTIME_MODE=${RUNTIME_MODE}（可选 in_process / resident）" >&2; exit 1 ;;
+esac
+# 常驻后权重已在内存，档前 available 天然低；参考线从 24 降到 12（冒烟后可再调）。
+# 显式传 GATE_MIN_AVAIL_GIB 时以用户值为准。
+if [ "$RUNTIME_MODE" = "resident" ] && [ -z "${GATE_MIN_AVAIL_GIB:-}" ]; then
+  GATE_MIN_AVAIL_GIB=12
+fi
+GATE_MIN_AVAIL_GIB="${GATE_MIN_AVAIL_GIB:-24}"
+
 # ---------------- 内存观测阈值（仅用于标注，不触发任何动作）----------------
-GATE_MIN_AVAIL_GIB="${GATE_MIN_AVAIL_GIB:-24}"           # 档前 available 参考下限（GiB）
+# GATE_MIN_AVAIL_GIB 默认值在 RUNTIME_MODE 解析后统一设置（resident=12 / in_process=24）
 GATE_MAX_WIRED_GIB="${GATE_MAX_WIRED_GIB:-16}"           # 档前 wired 参考上限（GiB）
 WATCHDOG_AVAIL_GIB="${WATCHDOG_AVAIL_GIB:-4}"            # 档内 available 低于该值开始计时（GiB）
 WATCHDOG_HOLD_S="${WATCHDOG_HOLD_S:-120}"                # 持续低于阈值多久记一次观测（秒）
@@ -157,6 +181,14 @@ mem_watchdog_observe() {
         echo "[watchdog] $(date +%H:%M:%S) available=${avail}GiB < ${WATCHDOG_AVAIL_GIB}GiB 持续 ${WATCHDOG_HOLD_S}s（只记录，不终止 bench）" \
           | tee -a "$OUT/run.log" "$unit/watchdog.log" >&2
         : > "$unit/watchdog.low_mem_observed"
+        if [ "$RUNTIME_MODE" = "resident" ] && [ "$RESIDENT_WATCHDOG_INTERRUPT" = "1" ]; then
+          # 可选中止：POST /interrupt 只打断当前张（粒度=1 步），不杀进程；
+          # bench 侧该张记 error 后继续/退出，由 bench rc 判定该档状态
+          echo "[watchdog] POST /interrupt（RESIDENT_WATCHDOG_INTERRUPT=1）" \
+            | tee -a "$OUT/run.log" "$unit/watchdog.log" >&2
+          curl -fsS -m 10 -X POST "$SERVER_URL/interrupt" >/dev/null 2>&1 || true
+          : > "$unit/watchdog.interrupt_sent"
+        fi
         low_since=0
       fi
     else
@@ -198,7 +230,7 @@ else:
   echo "$d_swapins $excess"
 }
 
-log "[sweep] out=$OUT start=$(date +%H:%M:%S) mode=题数驱动 sweep_mode=$SWEEP_MODE model=$MODEL_NAME runtime=mflux"
+log "[sweep] out=$OUT start=$(date +%H:%M:%S) mode=题数驱动 sweep_mode=$SWEEP_MODE model=$MODEL_NAME runtime=mflux runtime_mode=$RUNTIME_MODE"
 log "[sweep] repo=$REPO"
 log "[sweep] py=$PY"
 log "[sweep] manifest=$MANIFEST"
@@ -208,6 +240,72 @@ log "[sweep] calibration=$CALIBRATION_FILE"
 log "[sweep] artifact_root=$MD"
 log "[sweep] powermetrics=$PM_FILE"
 log "[sweep] mem_observe=record_only gate_ref(avail>=${GATE_MIN_AVAIL_GIB}GiB,wired<=${GATE_MAX_WIRED_GIB}GiB) watch_ref(avail<${WATCHDOG_AVAIL_GIB}GiB,hold=${WATCHDOG_HOLD_S}s) swapin_ref=${MAX_SWAPIN_PAGES} excess_ref(单张>${MAX_EXCESS_S}s,均值>${MAX_EXCESS_MEAN_S}s)"
+
+# ---------------- 常驻服务管理（仅 resident；只管理本次自己启动的服务）----------------
+SERVER_PID=""
+SERVER_STARTED_BY_US=0
+
+server_health() {
+  # 输出 /health JSON；不可达输出空串（调用方判定）
+  curl -fsS -m 10 "$SERVER_URL/health" 2>/dev/null || true
+}
+
+server_wait_ready() {
+  local waited=0 h
+  while [ "$waited" -lt "$SERVER_START_TIMEOUT_S" ]; do
+    h=$(server_health)
+    if [ -n "$h" ] && printf '%s' "$h" | "$PY" -c 'import json,sys; d=json.load(sys.stdin); sys.exit(0 if d.get("ok") else 1)' 2>/dev/null; then
+      return 0
+    fi
+    sleep 5; waited=$((waited+5))
+  done
+  return 1
+}
+
+server_start() {
+  # 已有服务在监听：只读校验指纹后复用（不杀他人服务）；否则自己启动并记录 PID
+  local h
+  h=$(server_health)
+  if [ -n "$h" ]; then
+    log "[server] 复用已在监听的服务: ${SERVER_URL}（不重启、不停止他人服务）"
+    printf '%s' "$h" > "$OUT/server_health_reused.json"
+    return 0
+  fi
+  log "[server] 启动常驻 mflux_server: port=$SERVER_PORT model=$MODEL_PATH quant=$QUANT"
+  "$PY" "${FAKE_SERVER_FILE:-tools/mflux_server.py}" \
+    --model-path "$MODEL_PATH" --quant "$QUANT" --resolution "$RESOLUTION" \
+    --steps "$STEPS" --guidance "$GUIDANCE" --scheduler "$SCHEDULER" \
+    --negative-prompt "$NEGATIVE_PROMPT" \
+    --host 127.0.0.1 --port "$SERVER_PORT" --pid-file "$OUT/mflux.pid" \
+    > "$OUT/server.log" 2>&1 &
+  SERVER_PID=$!
+  SERVER_STARTED_BY_US=1
+  echo "$SERVER_PID" > "$OUT/mflux.shell.pid"
+  if ! server_wait_ready; then
+    log "[server] ERROR: 服务 ${SERVER_START_TIMEOUT_S}s 内未就绪（见 $OUT/server.log）"
+    return 1
+  fi
+  server_health > "$OUT/server_health.json"
+  log "[server] ready pid=$SERVER_PID load 完成（health 落 $OUT/server_health.json）"
+  return 0
+}
+
+server_stop() {
+  # 只停本次自己启动的服务：先 POST /shutdown 优雅退出，超时再按精确 PID TERM
+  [ "$SERVER_STARTED_BY_US" = "1" ] || return 0
+  [ -n "$SERVER_PID" ] || return 0
+  kill -0 "$SERVER_PID" 2>/dev/null || return 0
+  log "[server] 停止常驻服务 pid=${SERVER_PID}（POST /shutdown）"
+  curl -fsS -m 10 -X POST "$SERVER_URL/shutdown" >/dev/null 2>&1 || true
+  local waited=0
+  while [ "$waited" -lt 30 ] && kill -0 "$SERVER_PID" 2>/dev/null; do
+    sleep 2; waited=$((waited+2))
+  done
+  if kill -0 "$SERVER_PID" 2>/dev/null; then
+    log "[server] WARN: /shutdown 30s 未退出，按精确 PID TERM: $SERVER_PID"
+    kill "$SERVER_PID" 2>/dev/null
+  fi
+}
 
 # ---------------- 前置检查（不通过就不开跑）----------------
 preflight() {
@@ -248,6 +346,25 @@ preflight() {
   local resid; resid=$(pgrep -f "resource_stressor|monitor_machine|bench_t2i" 2>/dev/null | grep -v "^$$\$" | tr '\n' ' ')
   [ -z "$resid" ] || { echo "[preflight] ERROR: 存在残留评测进程 PID: $resid" >&2; fail=1; }
 
+  if [ "$RUNTIME_MODE" = "resident" ]; then
+    [ -f "$REPO/tools/mflux_server.py" ] || { echo "[preflight] ERROR: 缺 tools/mflux_server.py" >&2; fail=1; }
+    command -v curl >/dev/null 2>&1 || { echo "[preflight] ERROR: resident 模式需要 curl" >&2; fail=1; }
+    local sh; sh=$(server_health)
+    if [ -n "$sh" ]; then
+      # 已有服务：只读校验参数指纹（不一致 = 端口被别的模型占用，不得开跑）
+      if ! printf '%s' "$sh" | "$PY" -c '
+import json, sys
+d = json.load(sys.stdin); p = d.get("params") or {}
+want = json.loads(sys.argv[1])
+bad = [k for k, v in want.items()
+       if (abs(p.get(k, -1e9) - v) > 1e-9 if isinstance(v, float) else p.get(k) != v)]
+sys.exit(1 if bad or not d.get("ok") else 0)'         "$(printf '{"model_path":"%s","quant":"%s","resolution":"%s","steps":%s,"guidance":%s,"scheduler":"%s"}'            "$MODEL_PATH" "$QUANT" "$RESOLUTION" "$STEPS" "$GUIDANCE" "$SCHEDULER")" 2>/dev/null; then
+        echo "[preflight] ERROR: $SERVER_URL 已有服务但参数指纹不一致（别的模型/口径占用端口）" >&2
+        fail=1
+      fi
+    fi
+  fi
+
   local avail_kb; avail_kb=$(df -k / | awk 'NR==2{print $4}')
   if [ -n "${avail_kb:-}" ] && [ "$avail_kb" -lt 20000000 ]; then
     echo "[preflight] WARN: 根分区可用空间 < 20GB（$((avail_kb/1024/1024))GB）" >&2
@@ -276,10 +393,12 @@ if ! preflight; then
 fi
 
 # ---------------- 环境/口径快照 ----------------
-PARAMS_JSON=$(printf '{"quant":"%s","resolution":"%s","steps":%s,"guidance":%s,"scheduler":"%s","negative_prompt_len":%s,"batch":%s,"warmup":%s,"warm_first_step_ratio":%s,"warm_first_image_ratio":%s,"sweep_mode":"%s","cooldown_s":%s,"model_repo":"%s","model_revision":"%s"}' \
+PARAMS_JSON=$(printf '{"quant":"%s","resolution":"%s","steps":%s,"guidance":%s,"scheduler":"%s","negative_prompt_len":%s,"batch":%s,"warmup":%s,"warm_first_step_ratio":%s,"warm_first_image_ratio":%s,"sweep_mode":"%s","cooldown_s":%s,"model_repo":"%s","model_revision":"%s","runtime_mode":"%s","server_url":"%s","prewarm":%s}' \
   "$QUANT" "$RESOLUTION" "$STEPS" "$GUIDANCE" "$SCHEDULER" "${#NEGATIVE_PROMPT}" "$BATCH" "$WARMUP" \
   "$WARM_FIRST_STEP_RATIO" "$WARM_FIRST_IMAGE_RATIO" "$SWEEP_MODE" "$COOLDOWN_S" \
-  "$MODEL_REPO" "$MODEL_REVISION")
+  "$MODEL_REPO" "$MODEL_REVISION" "$RUNTIME_MODE" \
+  "$([ "$RUNTIME_MODE" = resident ] && printf '%s' "$SERVER_URL" || printf '')" \
+  "$([ "$RUNTIME_MODE" = resident ] && printf '%s' "$PREWARM" || printf '0')")
 HASH_FLAG=""; [ "$HASH_WEIGHTS" = "1" ] && HASH_FLAG="--hash-weights"
 if [ ! -f "$OUT/env.json" ]; then
   "$PY" tools/snapshot_t2i_env.py --out "$OUT/env.json" --repo "$REPO" \
@@ -300,6 +419,8 @@ run_bench() {
   # WARMUP_PROMPTS 含空格，必须整体引号传递；留空则不传（bench 用内置池）
   local warmup_prompts_arg=""
   [ -n "$WARMUP_PROMPTS" ] && warmup_prompts_arg="--warmup-prompts $WARMUP_PROMPTS"
+  local server_arg=""
+  [ "$RUNTIME_MODE" = "resident" ] && server_arg="--server-url $SERVER_URL"
   "$PY" tools/bench_t2i.py \
     --manifest "$MANIFEST" \
     --model-path "$MODEL_PATH" \
@@ -317,9 +438,31 @@ run_bench() {
     --warm-first-step-ratio "$WARM_FIRST_STEP_RATIO" \
     --warm-first-image-ratio "$WARM_FIRST_IMAGE_RATIO" \
     --out "$out_dir" \
+    $server_arg \
     --live-counters-file "$counters" \
     > "$log_file" 2>&1
 }
+
+# ---------------- resident：起服务 + sweep 级预热条（完全同参，不计档位）----------------
+if [ "$RUNTIME_MODE" = "resident" ]; then
+  if ! server_start; then
+    log "[sweep] ABORT 常驻服务未就绪 $(date +%H:%M:%S)"
+    server_stop
+    exit 1
+  fi
+  if [ "$PREWARM" = "1" ] && [ ! -f "$OUT/prewarm/bench/run_summary.json" ]; then
+    PW="$OUT/prewarm"
+    mkdir -p "$PW"
+    log "[prewarm] start $(date +%H:%M:%S)（完全同参；不计入任何档位；落 ${PW}）"
+    if run_bench "$PW/bench" "$PW/workload.jsonl" "$PW/bench.log"; then
+      log "[prewarm] ok $(date +%H:%M:%S)"
+    else
+      log "[sweep] ABORT 预热条失败（见 $PW/bench.log）"
+      server_stop
+      exit 1
+    fi
+  fi
+fi
 
 UNITS_OK=0
 UNITS_FAIL=0
@@ -448,6 +591,7 @@ run_dim() {
     if [ "$status" != "ok" ] && [ "$STOP_ON_FAIL" = "1" ]; then
       log "[sweep] STOP_ON_FAIL=1，${dim} ${tier} 失败，中止整轮"
       log "[done] $OUT $(date +%H:%M:%S) units_ok=$UNITS_OK units_fail=$UNITS_FAIL"
+      server_stop
       exit 1
     fi
 
@@ -480,3 +624,4 @@ else
 fi
 
 log "[done] $OUT $(date +%H:%M:%S) units_ok=$UNITS_OK units_fail=$UNITS_FAIL"
+server_stop

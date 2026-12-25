@@ -897,7 +897,7 @@ def _sorted_units(units: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     return sorted(units, key=lambda x: (ORDER.get(x["resource"], 99), x["tier"], x["name"]))
 
 
-def _t2i_metrics_table_html(units: List[Dict[str, Any]]) -> str:
+def _t2i_metrics_table_html(units: List[Dict[str, Any]], root: Optional[Path] = None) -> str:
     """生图专属指标表：吞吐 / step 分位 / 冷热判据 / 清理策略（SSIM/PSNR 列已移除，数据层保留）。"""
     head = ("<tr><th>单元</th><th>张/小时</th><th>MP/小时</th>"
             "<th>step p50 中位 (s)</th><th>step p95 中位 (s)</th>"
@@ -926,6 +926,28 @@ def _t2i_metrics_table_html(units: List[Dict[str, Any]]) -> str:
             f"<td>{warm_txt}</td>"
             f"<td>{_f(_num(rs.get('model_load_s')), 3)}</td>"
             f"<td>{_esc(m.get('image_cleanup') or 'N/A')}</td></tr>")
+    # 注意 callout 全部由本轮数据实算：权重体积（env.json 文件清单求和）、
+    # 口径（run_summary 的 resolution/steps）、冷热矛盾实例（档级 tier_is_warm vs 逐张 is_warm）。
+    size_txt = ""
+    if root is not None:
+        env = load_env(root)
+        files = ((env.get("model") or {}).get("files")) or []
+        total = sum(float(f["size_bytes"]) for f in files
+                    if f.get("exists") and _finite(_num(f.get("size_bytes"))))
+        size_txt = f" {total / 1073741824:.0f} GB" if total > 0 else ""
+    rs0 = (units[0].get("run_summary") or {}) if units else {}
+    res = rs0.get("resolution") or "N/A"
+    steps = rs0.get("steps")
+    spec_txt = f"{res}/{steps} 步" if steps else str(res)
+    contra = ""
+    for u in units:
+        w = u.get("warm") or {}
+        rs = u.get("run_summary") or {}
+        n_ok = u.get("n_ok") or 0
+        if rs.get("tier_is_warm") is True and n_ok > 0 and (w.get("n_warm") or 0) == 0:
+            contra = (f"（本轮实例 {spec_txt}：{_esc(u['name'])} 档级 true、"
+                      f"逐张 0/{n_ok}）")
+            break
     return ("<section>\n<h2>生图专属指标（吞吐 / step 分位 / 冷热判据）</h2>\n"
             "<p class=\"muted\">张/小时 = n_ok ÷ Σ end_to_end_s × 3600；MP/小时 = 张/小时 × 分辨率百万像素；"
             "step p50/p95 中位 = 逐张取分位后再取档内中位数；池化 = 合并各张 <code>denoise_step_s_list</code> 后取分位；"
@@ -933,8 +955,9 @@ def _t2i_metrics_table_html(units: List[Dict[str, Any]]) -> str:
             "<code>bench/run_summary.json</code>。SSIM / PSNR 列已移除，均值仍保留在 metrics JSON 供追溯。</p>\n"
             f"<div class=\"table-wrap\"><table>{head}{''.join(rows)}</table></div>\n"
             "<div class=\"callout warn\"><b>注意：</b><code>model_load_s</code> 是 mmap 惰性加载的构造耗时，"
-            "<b>不代表</b> 36 GB 权重的真实换入代价（真实代价摊到首图首步）；逐张 <code>is_warm</code> 与档级 "
-            "<code>tier_is_warm</code> 可能互相矛盾（实测 1024²/30 步：档级 true、逐张 0/10），两者都只作标注，不拦截。</div>\n"
+            f"<b>不代表</b>{size_txt or '全量'} 权重的真实换入代价（真实代价摊到首图首步与逐图首步）；"
+            f"逐张 <code>is_warm</code> 与档级 <code>tier_is_warm</code> 可能互相矛盾{contra}，"
+            "两者都只作标注，不拦截。</div>\n"
             "</section>\n")
 
 
@@ -1356,7 +1379,7 @@ def build_html(units: List[Dict[str, Any]], task: str, run_id: str, out_html: Pa
 
     t2i_html = ""
     if task == "t2i":
-        t2i_html = _t2i_metrics_table_html(units)
+        t2i_html = _t2i_metrics_table_html(units, root=root)
     recheck_html = _recheck_table_html(recheck_units)
 
     if task == "t2i":

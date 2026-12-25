@@ -19,17 +19,17 @@
 
 | 文件 | 说明 |
 |---|---|
-| `results/Qwen-Image-4bit/report_t2i_4bit_20261224_195353_v5.html` | **4bit 轮 HTML v5（现行）**：v4 全部特性 + 结论节新增「瓶颈排序 带宽>GPU>CPU」数据驱动结论（v1–v4 留档） |
-| `results/Qwen-Image-4bit/report_t2i_4bit_20261224_195353_v5_metrics.json` | 4bit 汇总 metrics v5（组成项与 ssim/psnr 均值仍保留在 JSON 供追溯） |
-| `results/Qwen-Image/report_t2i_8bit_20261224_101155_v5.html` | 8bit 轮 HTML v5（同口径） |
-| `results/Qwen-Image/report_t2i_8bit_20261224_101155_v5_metrics.json` | 8bit 汇总 metrics v5 |
-| 旧版 `report_t2i_*`（v1–v4） | 留档只读：v1 旧名+组成图；v2 无单张耗时图；v3 含 SSIM/PSNR 列；v4 无瓶颈排序结论 |
+| `results/Qwen-Image-4bit/report_t2i_4bit_20261224_195353_v6.html` | **4bit 轮 HTML v6（现行）**：v5 全部特性 + 冷热判据注意文案改为数据驱动（权重体积/口径/矛盾实例按本轮实算，清除 36GB/30步/0/10 旧硬编码） |
+| `results/Qwen-Image-4bit/report_t2i_4bit_20261224_195353_v6_metrics.json` | 4bit 汇总 metrics v6（组成项与 ssim/psnr 均值仍保留在 JSON 供追溯） |
+| `results/Qwen-Image/report_t2i_8bit_20261224_101155_v6.html` | 8bit 轮 HTML v6（同口径） |
+| `results/Qwen-Image/report_t2i_8bit_20261224_101155_v6_metrics.json` | 8bit 汇总 metrics v6 |
+| 旧版 `report_t2i_*`（v1–v5） | 留档只读：v1 旧名+组成图；v2 无单张耗时图；v3 含 SSIM/PSNR；v4 无瓶颈排序；v5 冷热注意含旧硬编码 |
 
 命令（远端 `~/LLMEval`，可复现）：
 ```bash
 python3 tools/write_t2i_t2v_report.py --root results/Qwen-Image-4bit/stress_sweep_t2i_20261224_195353 \
-  --out-html results/Qwen-Image-4bit/report_t2i_4bit_20261224_195353_v5.html \
-  --out-metrics results/Qwen-Image-4bit/report_t2i_4bit_20261224_195353_v5_metrics.json \
+  --out-html results/Qwen-Image-4bit/report_t2i_4bit_20261224_195353_v6.html \
+  --out-metrics results/Qwen-Image-4bit/report_t2i_4bit_20261224_195353_v6_metrics.json \
   --task t2i --powermetrics-file results/Qwen-Image-4bit/powermetrics_qwen_image.txt \
   --theoretical-bandwidth-gb-s 307
 # 8bit 轮同理，root/输出/powermetrics 换为 Qwen-Image 目录

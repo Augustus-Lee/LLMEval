@@ -887,6 +887,10 @@ class T2iReportTest(unittest.TestCase):
             self.assertIn("生图专属指标", html)
             self.assertNotIn("<th>SSIM</th>", html)
             self.assertNotIn("<th>PSNR</th>", html)
+            # 注意 callout 不得残留旧轮硬编码（36 GB / 1024²/30 步 / 0/10）
+            self.assertNotIn("36 GB", html)
+            self.assertNotIn("1024²/30 步", html)
+            self.assertNotIn("0/10", html)
             self.assertIn("baseline_0", html)
             self.assertIn("cpu_20", html)
             # 两节已删除：标题与像素指纹都不再出现在 HTML

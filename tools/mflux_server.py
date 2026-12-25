@@ -31,6 +31,10 @@
   * 计时 hook / TimingCallback 与进程内 harness 完全同源（复用 bench_t2i.MfluxPipe），
     分段计时语义不变；EXIF 关闭、pixel_sha256 口径不变。
   * 缺失字段保持 null，不补 0、不估算。
+  * **MLX 线程亲和**：mlx 的默认 Stream 是 thread-local（模型在哪个线程建，eval 就必须
+    在哪个线程）。HTTP  handler 线程 ≠ 加载线程，直接 generate 会抛
+    「There is no Stream(cpu, 0) in current thread」。因此 load 与全部生成都固定在
+    同一个专用 worker 线程执行（HTTP 线程只投递任务 + 等结果），单 worker 串行口径不变。
 """
 
 from __future__ import annotations
@@ -41,6 +45,7 @@ import hashlib
 import json
 import os
 import platform
+import queue
 import sys
 import tempfile
 import threading
@@ -88,24 +93,51 @@ class ResidentService:
         self._pipe = pipe
         self._mflux = mflux_module
         self._orig_call_in_loop = None
+        # MLX 线程亲和：所有模型操作（load/generate/reset_cache）都投递到该 worker 线程
+        self._jobs = queue.Queue()
+        self._worker = threading.Thread(target=self._worker_loop,
+                                        name="mflux-mlx-worker", daemon=True)
+        self._worker.start()
+
+    def _worker_loop(self):
+        while True:
+            fn, done, box = self._jobs.get()
+            try:
+                box["result"] = fn()
+            except BaseException as e:  # noqa: BLE001
+                box["error"] = e
+            finally:
+                done.set()
+
+    def _run_on_worker(self, fn, timeout=None):
+        done = threading.Event()
+        box = {}
+        self._jobs.put((fn, done, box))
+        if not done.wait(timeout):
+            raise TimeoutError("mlx worker 任务超时")
+        if "error" in box:
+            raise box["error"]
+        return box.get("result")
 
     # ---- 生命周期 --------------------------------------------------------
 
     def load(self) -> float:
-        if self._pipe is None:
-            mflux = self._mflux if self._mflux is not None else _import_mflux()
-            if mflux is None:
-                raise RuntimeError("mflux 不可用（需在 ~/mflux-bench-venv 运行）")
-            self._pipe = MfluxPipe(
-                mflux, _QUANT_MAP[self.args.quant], self.width, self.height,
-                int(self.args.steps), model_path=self.args.model_path,
-                guidance=float(self.args.guidance), scheduler=self.args.scheduler,
-                negative_prompt=self.args.negative_prompt)
-        self.load_started_at_epoch = round(time.time(), 3)
-        self.load_s = round(float(self._pipe.load()), 3)
-        self.load_ended_at_epoch = round(time.time(), 3)
-        self._install_interrupt_hook()
-        return self.load_s
+        def _do():
+            if self._pipe is None:
+                mflux = self._mflux if self._mflux is not None else _import_mflux()
+                if mflux is None:
+                    raise RuntimeError("mflux 不可用（需在 ~/mflux-bench-venv 运行）")
+                self._pipe = MfluxPipe(
+                    mflux, _QUANT_MAP[self.args.quant], self.width, self.height,
+                    int(self.args.steps), model_path=self.args.model_path,
+                    guidance=float(self.args.guidance), scheduler=self.args.scheduler,
+                    negative_prompt=self.args.negative_prompt)
+            self.load_started_at_epoch = round(time.time(), 3)
+            self.load_s = round(float(self._pipe.load()), 3)
+            self.load_ended_at_epoch = round(time.time(), 3)
+            self._install_interrupt_hook()
+            return self.load_s
+        return self._run_on_worker(_do)
 
     def _install_interrupt_hook(self):
         """在 TimingCallback.call_in_loop 外包一层中断检查（保留原计时语义）。
@@ -179,16 +211,9 @@ class ResidentService:
 
     # ---- prompt_cache ----------------------------------------------------
 
-    def reset_prompt_cache(self) -> dict:
-        """清空 mflux prompt_cache（best-effort，多个可能挂载点都清）。
-
-        缓存键 = f"{prompt}|NEG|{negative}"（seed 不参与、跨档不失效）。常驻后若不清，
-        第 2 档起计分题全部命中缓存 → text_encode_s≈0，主判据失真。
-        返回各挂载点清理条数；找不到挂载点返回 cleared=null（客户端据此标注）。
-        """
+    def _cache_mounts(self):
         model = getattr(self._pipe, "_model", None)
-        cleared = {}
-        candidates = []
+        mounts = []
         for holder in (model, getattr(model, "prompt_encoder", None),
                        getattr(model, "text_encoder", None)):
             if holder is None:
@@ -196,12 +221,24 @@ class ResidentService:
             for attr in ("prompt_cache", "_prompt_cache"):
                 cache = getattr(holder, attr, None)
                 if isinstance(cache, dict):
-                    candidates.append((f"{type(holder).__name__}.{attr}", cache))
-        for name, cache in candidates:
-            cleared[name] = len(cache)
-            cache.clear()
-        return {"cleared": cleared or None,
-                "total": sum(cleared.values()) if cleared else None}
+                    mounts.append((f"{type(holder).__name__}.{attr}", cache))
+        return mounts
+
+    def reset_prompt_cache(self) -> dict:
+        """清空 mflux prompt_cache（best-effort，多个可能挂载点都清）。
+
+        缓存键 = f"{prompt}|NEG|{negative}"（seed 不参与、跨档不失效）。常驻后若不清，
+        第 2 档起计分题全部命中缓存 → text_encode_s≈0，主判据失真。
+        返回各挂载点清理条数；找不到挂载点返回 cleared=null（客户端据此标注）。
+        """
+        def _do():
+            cleared = {}
+            for name, cache in self._cache_mounts():
+                cleared[name] = len(cache)
+                cache.clear()
+            return {"cleared": cleared or None,
+                    "total": sum(cleared.values()) if cleared else None}
+        return self._run_on_worker(_do, timeout=60.0)
 
     # ---- 生成 --------------------------------------------------------------
 
@@ -222,53 +259,65 @@ class ResidentService:
         if not self._lock.acquire(blocking=False):
             raise BusyError("server busy（单 worker 串行，batch=1 口径不排队）")
         self._busy = True
-        tmp_path = None
+
+        def _do():
+            # 本函数整体在 mlx worker 线程执行（与 load 同线程 → Stream 亲和成立）
+            tmp_path = None
+            try:
+                if self.interrupted:
+                    raise ServerInterrupted("interrupt flag set（POST /interrupt 清除后重试）")
+                if req.get("reset_prompt_cache"):
+                    self._reset_cache_unlocked()
+                t0 = time.monotonic()
+                image = self._pipe.generate(prompt, seed)
+                metrics = dict(getattr(self._pipe, "last_metrics", None) or {})
+                pixel_sha = _pixel_sha256(image)
+                # PNG 字节走临时文件中转：与进程内 harness 相同的 save 路径（EXIF 已关）
+                fd, tmp_path = tempfile.mkstemp(suffix=".png", prefix="mflux_resident_")
+                os.close(fd)
+                image.save(path=tmp_path, overwrite=True)
+                with open(tmp_path, "rb") as f:
+                    png_bytes = f.read()
+                wall = round(time.monotonic() - t0, 3)
+                self.n_generated += 1
+                return {
+                    "metrics": metrics,
+                    "png_b64": base64.b64encode(png_bytes).decode("ascii"),
+                    "png_sha256": hashlib.sha256(png_bytes).hexdigest(),
+                    "pixel_sha256": pixel_sha,
+                    "peak_rss_gb": _peak_rss_gb(),
+                    "server_wall_s": wall,
+                    "interrupted": False,
+                }
+            except ServerInterrupted:
+                self.n_interrupted += 1
+                raise
+            except Exception:
+                self.n_failed += 1
+                raise
+            finally:
+                if tmp_path:
+                    try:
+                        os.unlink(tmp_path)
+                    except OSError:
+                        pass
+                cleanup_fn = getattr(self._pipe, "cleanup", None)
+                if callable(cleanup_fn):
+                    try:
+                        cleanup_fn(cleanup)
+                    except Exception:  # noqa: BLE001
+                        pass
+
         try:
-            if self.interrupted:
-                raise ServerInterrupted("interrupt flag set（POST /interrupt 清除后重试）")
-            if req.get("reset_prompt_cache"):
-                self.reset_prompt_cache()
-            t0 = time.monotonic()
-            image = self._pipe.generate(prompt, seed)
-            metrics = dict(getattr(self._pipe, "last_metrics", None) or {})
-            pixel_sha = _pixel_sha256(image)
-            # PNG 字节走临时文件中转：与进程内 harness 相同的 save 路径（EXIF 已关）
-            fd, tmp_path = tempfile.mkstemp(suffix=".png", prefix="mflux_resident_")
-            os.close(fd)
-            image.save(path=tmp_path, overwrite=True)
-            with open(tmp_path, "rb") as f:
-                png_bytes = f.read()
-            wall = round(time.monotonic() - t0, 3)
-            self.n_generated += 1
-            return {
-                "metrics": metrics,
-                "png_b64": base64.b64encode(png_bytes).decode("ascii"),
-                "png_sha256": hashlib.sha256(png_bytes).hexdigest(),
-                "pixel_sha256": pixel_sha,
-                "peak_rss_gb": _peak_rss_gb(),
-                "server_wall_s": wall,
-                "interrupted": False,
-            }
-        except ServerInterrupted:
-            self.n_interrupted += 1
-            raise
-        except Exception:
-            self.n_failed += 1
-            raise
+            return self._run_on_worker(_do)
         finally:
-            if tmp_path:
-                try:
-                    os.unlink(tmp_path)
-                except OSError:
-                    pass
-            cleanup_fn = getattr(self._pipe, "cleanup", None)
-            if callable(cleanup_fn):
-                try:
-                    cleanup_fn(cleanup)
-                except Exception:  # noqa: BLE001
-                    pass
             self._busy = False
             self._lock.release()
+
+    def _reset_cache_unlocked(self):
+        """worker 线程内部用：直接清缓存（不再投递任务，避免自等待死锁）。"""
+        for _name, cache in self._cache_mounts():
+            cache.clear()
 
 
 class BusyError(RuntimeError):

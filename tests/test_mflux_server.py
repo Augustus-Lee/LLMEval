@@ -276,6 +276,37 @@ class TestInterruptHook(unittest.TestCase):
         self.assertEqual(calls, [0, 1])       # 先走原回调（计时）再抛
 
 
+class TestWorkerThreadAffinity(unittest.TestCase):
+    """MLX Stream 是 thread-local：load / generate / reset_cache 必须同一线程。"""
+
+    def test_load_generate_reset_all_on_same_worker_thread(self):
+        seen = {}
+
+        class _ThreadRecordingPipe(_FakePipe):
+            def load(self):
+                seen["load"] = threading.current_thread().name
+                return super().load()
+
+            def generate(self, prompt, seed):
+                seen.setdefault("generate", []).append(threading.current_thread().name)
+                return super().generate(prompt, seed)
+
+        fx = _ServerFixture(pipe=_ThreadRecordingPipe())
+        try:
+            class _M:
+                prompt_cache = {"k": 1}
+            fx.pipe._model = _M()
+            _post(fx.url + "/generate", {"prompt": "a", "seed": 1})
+            _post(fx.url + "/generate", {"prompt": "b", "seed": 2})
+            _post(fx.url + "/reset_cache")
+            self.assertEqual(seen["load"], "mflux-mlx-worker")
+            self.assertEqual(seen["generate"], ["mflux-mlx-worker", "mflux-mlx-worker"])
+            self.assertNotEqual(seen["load"], threading.current_thread().name)
+            self.assertEqual(_M.prompt_cache, {})
+        finally:
+            fx.close()
+
+
 class TestClientFingerprint(unittest.TestCase):
     def _client_args_ns(self, **over):
         d = dict(model_path="/models/qwen-image-4bit", quant="4bit",

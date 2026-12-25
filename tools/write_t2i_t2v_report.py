@@ -24,6 +24,7 @@
     的 segments 里供追溯。
   - 图表：端到端耗时 + 其它关键指标（text_encode_plus_first_step_s / denoise_step_s /
     video_sec_per_hour）各一张「vs 档位」折线图，口径与端到端图一致（三条折线 + 0% baseline 点）；
+    生图另加「单张生成耗时」图（= e2e 均值，与核心图同值，便于与分段指标并排对照）；
     指标全为 N/A 时不出图（不补 0）。
   - ``--exclude <单元目录名>``（可重复或逗号分隔）：把指定档位单元（如内存换页严重的
     bandwidth_80）整体排除出 HTML 与 metrics；原始 sweep 数据不动，缺档位的折线断点不补 0。
@@ -1023,6 +1024,12 @@ def build_html(units: List[Dict[str, Any]], task: str, run_id: str, out_html: Pa
         ("视频产出率 video_sec_per_hour vs 档位（CPU / GPU / 带宽，0% = 无压测对照）",
          lambda u: u.get("video_sec_per_hour"), "video_sec_per_hour (秒视频/小时)", lambda v: f"{v:.3f} s/h"),
     ]
+    if task == "t2i":
+        # 生图专属：生成一张图需要多久（= 该档成功记录 end_to_end_s 均值，与核心图同值，
+        # 便于在本节与合计/去噪图并排对照）；t2v 无此图（video_sec_per_hour 全 N/A 自动不出）。
+        extra_specs.append(
+            ("单张生成耗时 seconds_per_image vs 档位（CPU / GPU / 带宽，0% = 无压测对照）",
+             lambda u: u["e2e"], "生成一张图耗时 (s)", lambda v: f"{v:.1f} s"))
     extra_charts = []
     for title, getter, y_label, fmt in extra_specs:
         svg = _metric_chart(title, getter, y_label, fmt)
@@ -1160,7 +1167,8 @@ def build_html(units: List[Dict[str, Any]], task: str, run_id: str, out_html: Pa
                                for k, v in sorted(idle_clusters.items()) if _finite(v))
         if cluster_txt:
             bits.append(f"同期 CPU 簇活跃度 {cluster_txt}")
-        txt = "，".join(bits) + " → <b>UMT5 文本编码实际在 CPU 上执行</b>"
+        enc_name = "Qwen2.5-VL" if task == "t2i" else "UMT5"
+        txt = "，".join(bits) + f" → <b>{enc_name} 文本编码实际在 CPU 上执行</b>"
         enc_getter = lambda u: u["segments"].get("text_encode_plus_first_step_s")
         enc_rel = _rel_txt(enc_getter)
         if enc_rel:
@@ -1327,6 +1335,13 @@ def build_html(units: List[Dict[str, Any]], task: str, run_id: str, out_html: Pa
     recheck_html = _recheck_table_html(recheck_units)
 
     if task == "t2i":
+        extra_metric_note = ('<div class="callout info"><b>口径：</b>'
+                             '<code>text_encode_plus_first_step_s</code> = 逐张文本编码 + 去噪首步耗时之和的档内均值；'
+                             '<code>denoise_step_s</code> = 去噪步均值（不含首步）；'
+                             '<b>单张生成耗时</b> = 该档全部成功记录 <code>end_to_end_s</code> 的均值'
+                             '（含文本编码、20 步去噪、VAE 解码与落盘；与第三节核心图同值，'
+                             '便于与分段指标并排对照）。生图记录无 num_frames/fps，'
+                             '视频产出率不适用（N/A 不出图）。</div>')
         data_note = ('<div class="callout info"><b>数据口径：</b>端到端耗时 = 该档全部成功记录的 '
                      '<code>end_to_end_s</code> 均值；加载耗时取 <code>model_load_s</code>（mmap 惰性，'
                      '不代表真实换入代价）；条/分钟 = 60 / 端到端均值（单并发，一条 = 一张图）。'
@@ -1359,6 +1374,11 @@ def build_html(units: List[Dict[str, Any]], task: str, run_id: str, out_html: Pa
         data_note = '{data_note}'
         metric_note = '{metric_note}'
         seg_note = '{seg_note}'
+        extra_metric_note = ('<div class="callout info"><b>口径：</b><code>text_encode_s</code> = UMT5 文本编码耗时；'
+                             '<code>first_step_s</code> = 高噪专家第 1 步耗时（含首步权重载入/调度）；'
+                             '<code>denoise_step_s</code> = 全部去噪步的均值（steps 步）；'
+                             '<code>video_sec_per_hour</code> = (num_frames / fps) ÷ end_to_end_s × 3600，'
+                             '即每小时产出多少秒视频（本轮 33 帧 / 16 fps ≈ 2.06 s 一条）。</div>')
 
     body = f"""
 <div class="wrap">
@@ -1386,7 +1406,7 @@ def build_html(units: List[Dict[str, Any]], task: str, run_id: str, out_html: Pa
 <h2>四、其它关键指标 vs 档位</h2>
 <p class="muted">与上图同口径：三条折线 = CPU / GPU / 带宽；X = 目标档位百分比；<b>0% 点为 baseline 无压测对照</b>，三条折线共用该点。鼠标悬停查看数值；取不到的分段字段保持 N/A，不补 0（缺线）。</p>
 <div>{extra_charts_html}</div>
-<div class="callout info"><b>口径：</b><code>text_encode_s</code> = UMT5 文本编码耗时；<code>first_step_s</code> = 高噪专家第 1 步耗时（含首步权重载入/调度）；<code>denoise_step_s</code> = 全部去噪步的均值（steps 步）；<code>video_sec_per_hour</code> = (num_frames / fps) ÷ end_to_end_s × 3600，即每小时产出多少秒视频（本轮 33 帧 / 16 fps ≈ 2.06 s 一条）。</div>
+{extra_metric_note}
 {sens_note}
 </section>
 

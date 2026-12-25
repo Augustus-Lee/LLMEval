@@ -238,7 +238,7 @@ class ExtraChartsTest(unittest.TestCase):
             self.assertAlmostEqual(u["segments"]["denoise_step_s"], 150.0, places=6)
 
     def test_no_video_chart_without_frames(self):
-        """生图记录没有 num_frames / fps：不出视频产出率图，也不出「视频秒/小时」列。"""
+        """生图记录没有 num_frames / fps：不出视频产出率图，改出「单张生成耗时」图。"""
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             units = []
@@ -253,8 +253,12 @@ class ExtraChartsTest(unittest.TestCase):
             self.assertIsNone(units[0]["video_sec_per_hour"])
             self.assertNotIn("video_sec_per_hour vs 档位", html)
             self.assertNotIn("视频秒/小时", html)
-            # 分段字段全缺 → 其它图也不出，只剩端到端图
-            self.assertEqual(html.count('<svg class="chart-svg"'), 1)
+            # 生图专属：单张生成耗时图（= e2e 均值）；口径说明不得残留 UMT5/视频文案
+            self.assertIn("单张生成耗时 seconds_per_image vs 档位", html)
+            self.assertIn("生成一张图耗时 (s)", html)
+            self.assertNotIn("UMT5", html)
+            # 分段字段全缺 → 合计/去噪图不出；端到端 1 + 单张生成耗时 1 = 2 张
+            self.assertEqual(html.count('<svg class="chart-svg"'), 2)
 
 
 class ExcludeUnitsTest(unittest.TestCase):

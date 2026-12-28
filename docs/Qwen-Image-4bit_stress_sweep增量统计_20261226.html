@@ -1,0 +1,259 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Qwen-Image-4bit stress_sweep 增量统计（full13_postreboot_20261226_104742）</title>
+<style>
+:root { --ink:#1f2937; --muted:#6b7280; --line:#e5e7eb; --blue:#2563eb; --bg:#f5f7fb; --card:#ffffff; }
+* { box-sizing:border-box; }
+body { margin:0; font-family:-apple-system,BlinkMacSystemFont,"PingFang SC","Hiragino Sans GB","Microsoft YaHei",sans-serif; color:var(--ink); background:var(--bg); line-height:1.6; }
+.wrap { max-width:1240px; margin:0 auto; padding:28px 20px 60px; }
+h1 { font-size:24px; margin:0 0 14px; }
+h2 { font-size:20px; margin:32px 0 10px; padding-left:10px; border-left:4px solid var(--blue); }
+h3 { font-size:15.5px; margin:20px 0 6px; color:#1e3a8a; }
+.callout { border-left:4px solid var(--blue); background:#eff6ff; padding:9px 13px; border-radius:8px; margin:10px 0; font-size:13px; }
+.table-wrap { overflow-x:auto; }
+table { border-collapse:collapse; width:100%; font-size:13px; margin:8px 0 14px; }
+th,td { border:1px solid var(--line); padding:6px 9px; text-align:left; vertical-align:top; }
+th { background:#f8fafc; color:#334155; font-weight:600; }
+td.num, th.num { text-align:right; font-variant-numeric:tabular-nums; white-space:nowrap; }
+code { background:#f1f5f9; padding:1px 5px; border-radius:4px; font-size:12px; }
+ul { margin:8px 0 8px 20px; padding:0; }
+li { margin:5px 0; font-size:13.5px; }
+figure { margin:12px 0; background:var(--card); border:1px solid var(--line); border-radius:12px; padding:12px; }
+figure svg { max-width:100%; height:auto; display:block; }
+.footer { color:var(--muted); font-size:12px; margin-top:26px; border-top:1px solid var(--line); padding-top:12px; }
+</style>
+</head>
+<body><div class="wrap"><h1>Qwen-Image-4bit stress_sweep 增量统计（full13_postreboot_20261226_104742）</h1><div class="callout"><b>生成时间：</b>2026-12-28 11:52:00（Asia/Shanghai）</div><div class="callout"><b>数据源：</b><code>/Users/augustus/Desktop/Huawei/Qwen-Image 20B /4bit/stress_sweep_t2i_full13_postreboot_20261226_104742</code></div><div class="callout">口径（参考 LLMBenchmark/docs/stress_sweep-四模型增量统计汇总.md）：每个档位先求该档均值；增量 = 当前档位均值 − 上一档位均值。<b>档位序列为 0（基线）→ 20 → 40 → 60 → 80，增量含 0→20</b>——<code>baseline_0</code> 本轮档后判据 ok（excess -0.2s），可作 0 档参照。</div><div class="callout">影响指标取 <code>workload.jsonl</code> 成功记录；机器指标取生成窗口（<code>run_summary</code> 加载起点 / 首条 <code>started_at_epoch</code> → 末条 <code>ended_at_epoch</code>）内 <code>monitor/metrics.jsonl</code> 均值（available / compressor 取极值，swap 取窗口内增量）；压测达成取该档 <code>stressor_status.jsonl</code> 全部记录均值。缺失字段显示 <code>—</code>，不补 0。</div><div class="callout">基线档没有压测器，压测达成类指标（stressor 达成 CPU% / gpu_duty / 实测带宽）在 0 档与 0→20 显示 <code>—</code>。</div><div class="callout">GPU 压测器窗口 effUtil 按「启动 → 首请求」窗口、逐采样 Σ(f_i×r_i)/f_max 后窗口内平均（f_max=1620 MHz；来源 <code>results/Qwen-Image-4bit/full13_postreboot_20261226/powermetrics_sweep_window.txt</code>）（本轮该窗口仅 5–6 s、每档 2–3 个采样，数值偏粗）。</div><h2>重要指标增量图</h2><figure><svg xmlns="http://www.w3.org/2000/svg" width="1580" height="410" viewBox="0 0 1580 410" font-family="PingFang SC, Arial, sans-serif">
+<rect width="100%" height="100%" fill="#ffffff"/>
+<text x="790.0" y="28" text-anchor="middle" font-size="22" font-weight="700" fill="#0f172a">Qwen-Image-4bit 重要指标相邻档位增量（0→80）</text>
+<text x="290.0" y="82.0" text-anchor="middle" font-size="14" font-weight="600" fill="#1e3a8a">CPU：整机 CPU used% 增量</text>
+<rect x="90" y="96" width="400" height="236" fill="#f8fafc" stroke="#e5e7eb" stroke-width="1"/>
+<text x="82" y="106" text-anchor="end" font-size="10" fill="#64748b">25.0%</text>
+<line x1="90" y1="328.00" x2="490" y2="328.00" stroke="#64748b" stroke-width="1"/>
+<rect x="133.00" y="263.39" width="14.0" height="64.61" rx="2" fill="#2563eb"/>
+<text x="140.00" y="348.00" text-anchor="middle" font-size="10.5" fill="#334155">0→20</text>
+<rect x="233.00" y="149.10" width="14.0" height="178.90" rx="2" fill="#2563eb"/>
+<text x="240.00" y="348.00" text-anchor="middle" font-size="10.5" fill="#334155">20→40</text>
+<rect x="333.00" y="153.40" width="14.0" height="174.60" rx="2" fill="#2563eb"/>
+<text x="340.00" y="348.00" text-anchor="middle" font-size="10.5" fill="#334155">40→60</text>
+<rect x="433.00" y="153.05" width="14.0" height="174.95" rx="2" fill="#2563eb"/>
+<text x="440.00" y="348.00" text-anchor="middle" font-size="10.5" fill="#334155">60→80</text>
+<text x="140.00" y="259.39" text-anchor="middle" font-size="8.5" fill="#334155">+7.3</text>
+<text x="240.00" y="145.10" text-anchor="middle" font-size="8.5" fill="#334155">+20.3</text>
+<text x="340.00" y="149.40" text-anchor="middle" font-size="8.5" fill="#334155">+19.8</text>
+<text x="440.00" y="149.05" text-anchor="middle" font-size="8.5" fill="#334155">+19.9</text>
+<text x="490" y="108" text-anchor="end" font-size="10" fill="#64748b">单位：%</text>
+<text x="790.0" y="82.0" text-anchor="middle" font-size="14" font-weight="600" fill="#1e3a8a">GPU：压测器窗口 effUtil Σ(f_i×r_i)/1620 增量（启动→首请求）</text>
+<rect x="590" y="96" width="400" height="236" fill="#f8fafc" stroke="#e5e7eb" stroke-width="1"/>
+<text x="582" y="106" text-anchor="end" font-size="10" fill="#64748b">40.0%</text>
+<line x1="590" y1="328.00" x2="990" y2="328.00" stroke="#64748b" stroke-width="1"/>
+<rect x="633.00" y="324.50" width="14.0" height="3.50" rx="2" fill="#059669"/>
+<text x="640.00" y="348.00" text-anchor="middle" font-size="10.5" fill="#334155">0→20</text>
+<rect x="733.00" y="230.97" width="14.0" height="97.03" rx="2" fill="#059669"/>
+<text x="740.00" y="348.00" text-anchor="middle" font-size="10.5" fill="#334155">20→40</text>
+<rect x="833.00" y="264.27" width="14.0" height="63.73" rx="2" fill="#059669"/>
+<text x="840.00" y="348.00" text-anchor="middle" font-size="10.5" fill="#334155">40→60</text>
+<rect x="933.00" y="163.62" width="14.0" height="164.38" rx="2" fill="#059669"/>
+<text x="940.00" y="348.00" text-anchor="middle" font-size="10.5" fill="#334155">60→80</text>
+<text x="640.00" y="320.50" text-anchor="middle" font-size="8.5" fill="#334155">+0.6</text>
+<text x="740.00" y="226.97" text-anchor="middle" font-size="8.5" fill="#334155">+17.6</text>
+<text x="840.00" y="260.27" text-anchor="middle" font-size="8.5" fill="#334155">+11.6</text>
+<text x="940.00" y="159.62" text-anchor="middle" font-size="8.5" fill="#334155">+29.9</text>
+<text x="990" y="108" text-anchor="end" font-size="10" fill="#64748b">单位：%</text>
+<text x="1290.0" y="82.0" text-anchor="middle" font-size="14" font-weight="600" fill="#1e3a8a">带宽：带宽占比率(实测/307) 增量</text>
+<rect x="1090" y="96" width="400" height="236" fill="#f8fafc" stroke="#e5e7eb" stroke-width="1"/>
+<text x="1082" y="106" text-anchor="end" font-size="10" fill="#64748b">20.0%</text>
+<line x1="1090" y1="328.00" x2="1490" y2="328.00" stroke="#64748b" stroke-width="1"/>
+<text x="1140.00" y="348.00" text-anchor="middle" font-size="10.5" fill="#334155">0→20</text>
+<rect x="1233.00" y="192.54" width="14.0" height="135.46" rx="2" fill="#d97706"/>
+<text x="1240.00" y="348.00" text-anchor="middle" font-size="10.5" fill="#334155">20→40</text>
+<rect x="1333.00" y="136.18" width="14.0" height="191.82" rx="2" fill="#d97706"/>
+<text x="1340.00" y="348.00" text-anchor="middle" font-size="10.5" fill="#334155">40→60</text>
+<rect x="1433.00" y="204.18" width="14.0" height="123.82" rx="2" fill="#d97706"/>
+<text x="1440.00" y="348.00" text-anchor="middle" font-size="10.5" fill="#334155">60→80</text>
+<text x="1240.00" y="188.54" text-anchor="middle" font-size="8.5" fill="#334155">+12.3</text>
+<text x="1340.00" y="132.18" text-anchor="middle" font-size="8.5" fill="#334155">+17.4</text>
+<text x="1440.00" y="200.18" text-anchor="middle" font-size="8.5" fill="#334155">+11.3</text>
+<text x="1490" y="108" text-anchor="end" font-size="10" fill="#64748b">单位：%</text>
+</svg></figure><h2>影响指标增量图</h2><figure><svg xmlns="http://www.w3.org/2000/svg" width="1580" height="708" viewBox="0 0 1580 708" font-family="PingFang SC, Arial, sans-serif">
+<rect width="100%" height="100%" fill="#ffffff"/>
+<text x="790.0" y="28" text-anchor="middle" font-size="22" font-weight="700" fill="#0f172a">Qwen-Image-4bit 影响指标相邻档位增量（0→80）</text>
+<rect x="679" y="40" width="14" height="14" rx="2" fill="#2563eb"/>
+<text x="699" y="52" font-size="12" fill="#1f2937">CPU</text>
+<rect x="753" y="40" width="14" height="14" rx="2" fill="#059669"/>
+<text x="773" y="52" font-size="12" fill="#1f2937">GPU</text>
+<rect x="827" y="40" width="14" height="14" rx="2" fill="#d97706"/>
+<text x="847" y="52" font-size="12" fill="#1f2937">带宽</text>
+<text x="290.0" y="82.0" text-anchor="middle" font-size="14" font-weight="600" fill="#1e3a8a">端到端 e2e 增量</text>
+<rect x="90" y="96" width="400" height="236" fill="#f8fafc" stroke="#e5e7eb" stroke-width="1"/>
+<text x="82" y="106" text-anchor="end" font-size="10" fill="#64748b">80.0s</text>
+<line x1="90" y1="328.00" x2="490" y2="328.00" stroke="#64748b" stroke-width="1"/>
+<rect x="115.00" y="305.37" width="14.0" height="22.63" rx="2" fill="#2563eb"/>
+<rect x="133.00" y="286.08" width="14.0" height="41.92" rx="2" fill="#059669"/>
+<rect x="151.00" y="277.82" width="14.0" height="50.18" rx="2" fill="#d97706"/>
+<text x="140.00" y="348.00" text-anchor="middle" font-size="10.5" fill="#334155">0→20</text>
+<rect x="215.00" y="302.76" width="14.0" height="25.24" rx="2" fill="#2563eb"/>
+<rect x="233.00" y="284.43" width="14.0" height="43.57" rx="2" fill="#059669"/>
+<rect x="251.00" y="267.35" width="14.0" height="60.65" rx="2" fill="#d97706"/>
+<text x="240.00" y="348.00" text-anchor="middle" font-size="10.5" fill="#334155">20→40</text>
+<rect x="315.00" y="301.80" width="14.0" height="26.20" rx="2" fill="#2563eb"/>
+<rect x="333.00" y="288.96" width="14.0" height="39.04" rx="2" fill="#059669"/>
+<rect x="351.00" y="180.24" width="14.0" height="147.76" rx="2" fill="#d97706"/>
+<text x="340.00" y="348.00" text-anchor="middle" font-size="10.5" fill="#334155">40→60</text>
+<rect x="415.00" y="327.50" width="14.0" height="0.50" rx="2" fill="#2563eb"/>
+<rect x="433.00" y="254.21" width="14.0" height="73.79" rx="2" fill="#059669"/>
+<rect x="451.00" y="233.02" width="14.0" height="94.98" rx="2" fill="#d97706"/>
+<text x="440.00" y="348.00" text-anchor="middle" font-size="10.5" fill="#334155">60→80</text>
+<text x="122.00" y="301.37" text-anchor="middle" font-size="8.5" fill="#334155">+8.2</text>
+<text x="140.00" y="282.08" text-anchor="middle" font-size="8.5" fill="#334155">+15.2</text>
+<text x="158.00" y="263.82" text-anchor="middle" font-size="8.5" fill="#334155">+18.2</text>
+<text x="222.00" y="298.76" text-anchor="middle" font-size="8.5" fill="#334155">+9.2</text>
+<text x="240.00" y="280.43" text-anchor="middle" font-size="8.5" fill="#334155">+15.8</text>
+<text x="258.00" y="263.35" text-anchor="middle" font-size="8.5" fill="#334155">+22.1</text>
+<text x="322.00" y="297.80" text-anchor="middle" font-size="8.5" fill="#334155">+9.5</text>
+<text x="340.00" y="284.96" text-anchor="middle" font-size="8.5" fill="#334155">+14.2</text>
+<text x="358.00" y="176.24" text-anchor="middle" font-size="8.5" fill="#334155">+53.7</text>
+<text x="422.00" y="323.50" text-anchor="middle" font-size="8.5" fill="#334155">+0.1</text>
+<text x="440.00" y="250.21" text-anchor="middle" font-size="8.5" fill="#334155">+26.8</text>
+<text x="458.00" y="229.02" text-anchor="middle" font-size="8.5" fill="#334155">+34.5</text>
+<text x="490" y="108" text-anchor="end" font-size="10" fill="#64748b">单位：s</text>
+<text x="790.0" y="82.0" text-anchor="middle" font-size="14" font-weight="600" fill="#1e3a8a">去噪单步均值增量</text>
+<rect x="590" y="96" width="400" height="236" fill="#f8fafc" stroke="#e5e7eb" stroke-width="1"/>
+<text x="582" y="106" text-anchor="end" font-size="10" fill="#64748b">3.00s</text>
+<text x="582" y="332" text-anchor="end" font-size="10" fill="#64748b">−3.00s</text>
+<line x1="590" y1="214.00" x2="990" y2="214.00" stroke="#64748b" stroke-width="1"/>
+<rect x="615.00" y="199.62" width="14.0" height="14.38" rx="2" fill="#2563eb"/>
+<rect x="633.00" y="187.00" width="14.0" height="27.00" rx="2" fill="#059669"/>
+<rect x="651.00" y="181.90" width="14.0" height="32.10" rx="2" fill="#d97706"/>
+<text x="640.00" y="348.00" text-anchor="middle" font-size="10.5" fill="#334155">0→20</text>
+<rect x="715.00" y="196.92" width="14.0" height="17.08" rx="2" fill="#2563eb"/>
+<rect x="733.00" y="184.11" width="14.0" height="29.89" rx="2" fill="#059669"/>
+<rect x="751.00" y="172.97" width="14.0" height="41.03" rx="2" fill="#d97706"/>
+<text x="740.00" y="348.00" text-anchor="middle" font-size="10.5" fill="#334155">20→40</text>
+<rect x="815.00" y="196.09" width="14.0" height="17.91" rx="2" fill="#2563eb"/>
+<rect x="833.00" y="188.70" width="14.0" height="25.30" rx="2" fill="#059669"/>
+<rect x="851.00" y="116.46" width="14.0" height="97.54" rx="2" fill="#d97706"/>
+<text x="840.00" y="348.00" text-anchor="middle" font-size="10.5" fill="#334155">40→60</text>
+<rect x="915.00" y="214.00" width="14.0" height="0.54" rx="2" fill="#2563eb"/>
+<rect x="933.00" y="166.20" width="14.0" height="47.80" rx="2" fill="#059669"/>
+<rect x="951.00" y="152.34" width="14.0" height="61.66" rx="2" fill="#d97706"/>
+<text x="940.00" y="348.00" text-anchor="middle" font-size="10.5" fill="#334155">60→80</text>
+<text x="622.00" y="195.62" text-anchor="middle" font-size="8.5" fill="#334155">+0.39</text>
+<text x="640.00" y="183.00" text-anchor="middle" font-size="8.5" fill="#334155">+0.74</text>
+<text x="658.00" y="167.90" text-anchor="middle" font-size="8.5" fill="#334155">+0.88</text>
+<text x="722.00" y="192.92" text-anchor="middle" font-size="8.5" fill="#334155">+0.47</text>
+<text x="740.00" y="180.11" text-anchor="middle" font-size="8.5" fill="#334155">+0.82</text>
+<text x="758.00" y="168.97" text-anchor="middle" font-size="8.5" fill="#334155">+1.12</text>
+<text x="822.00" y="192.09" text-anchor="middle" font-size="8.5" fill="#334155">+0.49</text>
+<text x="840.00" y="174.70" text-anchor="middle" font-size="8.5" fill="#334155">+0.69</text>
+<text x="858.00" y="112.46" text-anchor="middle" font-size="8.5" fill="#334155">+2.66</text>
+<text x="922.00" y="224.54" text-anchor="middle" font-size="8.5" fill="#334155">−0.01</text>
+<text x="940.00" y="162.20" text-anchor="middle" font-size="8.5" fill="#334155">+1.30</text>
+<text x="958.00" y="148.34" text-anchor="middle" font-size="8.5" fill="#334155">+1.68</text>
+<text x="990" y="108" text-anchor="end" font-size="10" fill="#64748b">单位：s</text>
+<text x="1290.0" y="82.0" text-anchor="middle" font-size="14" font-weight="600" fill="#1e3a8a">去噪单步 p50 增量</text>
+<rect x="1090" y="96" width="400" height="236" fill="#f8fafc" stroke="#e5e7eb" stroke-width="1"/>
+<text x="1082" y="106" text-anchor="end" font-size="10" fill="#64748b">3.00s</text>
+<text x="1082" y="332" text-anchor="end" font-size="10" fill="#64748b">−3.00s</text>
+<line x1="1090" y1="214.00" x2="1490" y2="214.00" stroke="#64748b" stroke-width="1"/>
+<rect x="1115.00" y="199.47" width="14.0" height="14.53" rx="2" fill="#2563eb"/>
+<rect x="1133.00" y="186.95" width="14.0" height="27.05" rx="2" fill="#059669"/>
+<rect x="1151.00" y="182.40" width="14.0" height="31.60" rx="2" fill="#d97706"/>
+<text x="1140.00" y="348.00" text-anchor="middle" font-size="10.5" fill="#334155">0→20</text>
+<rect x="1215.00" y="195.90" width="14.0" height="18.10" rx="2" fill="#2563eb"/>
+<rect x="1233.00" y="184.24" width="14.0" height="29.76" rx="2" fill="#059669"/>
+<rect x="1251.00" y="172.35" width="14.0" height="41.65" rx="2" fill="#d97706"/>
+<text x="1240.00" y="348.00" text-anchor="middle" font-size="10.5" fill="#334155">20→40</text>
+<rect x="1315.00" y="196.65" width="14.0" height="17.35" rx="2" fill="#2563eb"/>
+<rect x="1333.00" y="188.65" width="14.0" height="25.35" rx="2" fill="#059669"/>
+<rect x="1351.00" y="116.47" width="14.0" height="97.53" rx="2" fill="#d97706"/>
+<text x="1340.00" y="348.00" text-anchor="middle" font-size="10.5" fill="#334155">40→60</text>
+<rect x="1415.00" y="214.00" width="14.0" height="2.16" rx="2" fill="#2563eb"/>
+<rect x="1433.00" y="166.20" width="14.0" height="47.80" rx="2" fill="#059669"/>
+<rect x="1451.00" y="152.46" width="14.0" height="61.54" rx="2" fill="#d97706"/>
+<text x="1440.00" y="348.00" text-anchor="middle" font-size="10.5" fill="#334155">60→80</text>
+<text x="1122.00" y="195.47" text-anchor="middle" font-size="8.5" fill="#334155">+0.40</text>
+<text x="1140.00" y="182.95" text-anchor="middle" font-size="8.5" fill="#334155">+0.74</text>
+<text x="1158.00" y="168.40" text-anchor="middle" font-size="8.5" fill="#334155">+0.86</text>
+<text x="1222.00" y="191.90" text-anchor="middle" font-size="8.5" fill="#334155">+0.49</text>
+<text x="1240.00" y="180.24" text-anchor="middle" font-size="8.5" fill="#334155">+0.81</text>
+<text x="1258.00" y="168.35" text-anchor="middle" font-size="8.5" fill="#334155">+1.14</text>
+<text x="1322.00" y="192.65" text-anchor="middle" font-size="8.5" fill="#334155">+0.47</text>
+<text x="1340.00" y="174.65" text-anchor="middle" font-size="8.5" fill="#334155">+0.69</text>
+<text x="1358.00" y="112.47" text-anchor="middle" font-size="8.5" fill="#334155">+2.66</text>
+<text x="1422.00" y="226.16" text-anchor="middle" font-size="8.5" fill="#334155">−0.06</text>
+<text x="1440.00" y="162.20" text-anchor="middle" font-size="8.5" fill="#334155">+1.30</text>
+<text x="1458.00" y="148.46" text-anchor="middle" font-size="8.5" fill="#334155">+1.68</text>
+<text x="1490" y="108" text-anchor="end" font-size="10" fill="#64748b">单位：s</text>
+<text x="290.0" y="380.0" text-anchor="middle" font-size="14" font-weight="600" fill="#1e3a8a">首步 first_step_s 增量</text>
+<rect x="90" y="394" width="400" height="236" fill="#f8fafc" stroke="#e5e7eb" stroke-width="1"/>
+<text x="82" y="404" text-anchor="end" font-size="10" fill="#64748b">3.00s</text>
+<line x1="90" y1="626.00" x2="490" y2="626.00" stroke="#64748b" stroke-width="1"/>
+<rect x="115.00" y="603.95" width="14.0" height="22.05" rx="2" fill="#2563eb"/>
+<rect x="133.00" y="574.35" width="14.0" height="51.65" rx="2" fill="#059669"/>
+<rect x="151.00" y="562.91" width="14.0" height="63.09" rx="2" fill="#d97706"/>
+<text x="140.00" y="646.00" text-anchor="middle" font-size="10.5" fill="#334155">0→20</text>
+<rect x="215.00" y="577.30" width="14.0" height="48.70" rx="2" fill="#2563eb"/>
+<rect x="233.00" y="563.99" width="14.0" height="62.01" rx="2" fill="#059669"/>
+<rect x="251.00" y="546.48" width="14.0" height="79.52" rx="2" fill="#d97706"/>
+<text x="240.00" y="646.00" text-anchor="middle" font-size="10.5" fill="#334155">20→40</text>
+<rect x="315.00" y="600.69" width="14.0" height="25.31" rx="2" fill="#2563eb"/>
+<rect x="333.00" y="585.37" width="14.0" height="40.63" rx="2" fill="#059669"/>
+<rect x="351.00" y="433.20" width="14.0" height="192.80" rx="2" fill="#d97706"/>
+<text x="340.00" y="646.00" text-anchor="middle" font-size="10.5" fill="#334155">40→60</text>
+<rect x="415.00" y="615.45" width="14.0" height="10.55" rx="2" fill="#2563eb"/>
+<rect x="433.00" y="537.84" width="14.0" height="88.16" rx="2" fill="#059669"/>
+<rect x="451.00" y="486.27" width="14.0" height="139.73" rx="2" fill="#d97706"/>
+<text x="440.00" y="646.00" text-anchor="middle" font-size="10.5" fill="#334155">60→80</text>
+<text x="122.00" y="599.95" text-anchor="middle" font-size="8.5" fill="#334155">+0.30</text>
+<text x="140.00" y="570.35" text-anchor="middle" font-size="8.5" fill="#334155">+0.70</text>
+<text x="158.00" y="558.91" text-anchor="middle" font-size="8.5" fill="#334155">+0.86</text>
+<text x="222.00" y="573.30" text-anchor="middle" font-size="8.5" fill="#334155">+0.66</text>
+<text x="240.00" y="559.99" text-anchor="middle" font-size="8.5" fill="#334155">+0.85</text>
+<text x="258.00" y="542.48" text-anchor="middle" font-size="8.5" fill="#334155">+1.08</text>
+<text x="322.00" y="596.69" text-anchor="middle" font-size="8.5" fill="#334155">+0.35</text>
+<text x="340.00" y="581.37" text-anchor="middle" font-size="8.5" fill="#334155">+0.55</text>
+<text x="358.00" y="429.20" text-anchor="middle" font-size="8.5" fill="#334155">+2.63</text>
+<text x="422.00" y="611.45" text-anchor="middle" font-size="8.5" fill="#334155">+0.14</text>
+<text x="440.00" y="533.84" text-anchor="middle" font-size="8.5" fill="#334155">+1.20</text>
+<text x="458.00" y="482.27" text-anchor="middle" font-size="8.5" fill="#334155">+1.91</text>
+<text x="490" y="406" text-anchor="end" font-size="10" fill="#64748b">单位：s</text>
+<text x="790.0" y="380.0" text-anchor="middle" font-size="14" font-weight="600" fill="#1e3a8a">张/小时增量</text>
+<rect x="590" y="394" width="400" height="236" fill="#f8fafc" stroke="#e5e7eb" stroke-width="1"/>
+<text x="582" y="404" text-anchor="end" font-size="10" fill="#64748b">2.500张/h</text>
+<text x="582" y="630" text-anchor="end" font-size="10" fill="#64748b">−2.500张/h</text>
+<line x1="590" y1="512.00" x2="990" y2="512.00" stroke="#64748b" stroke-width="1"/>
+<rect x="615.00" y="512.00" width="14.0" height="23.82" rx="2" fill="#2563eb"/>
+<rect x="633.00" y="512.00" width="14.0" height="42.87" rx="2" fill="#059669"/>
+<rect x="651.00" y="512.00" width="14.0" height="50.69" rx="2" fill="#d97706"/>
+<text x="640.00" y="646.00" text-anchor="middle" font-size="10.5" fill="#334155">0→20</text>
+<rect x="715.00" y="512.00" width="14.0" height="24.70" rx="2" fill="#2563eb"/>
+<rect x="733.00" y="512.00" width="14.0" height="39.25" rx="2" fill="#059669"/>
+<rect x="751.00" y="512.00" width="14.0" height="52.13" rx="2" fill="#d97706"/>
+<text x="740.00" y="646.00" text-anchor="middle" font-size="10.5" fill="#334155">20→40</text>
+<rect x="815.00" y="512.00" width="14.0" height="23.77" rx="2" fill="#2563eb"/>
+<rect x="833.00" y="512.00" width="14.0" height="31.33" rx="2" fill="#059669"/>
+<rect x="851.00" y="512.00" width="14.0" height="97.28" rx="2" fill="#d97706"/>
+<text x="840.00" y="646.00" text-anchor="middle" font-size="10.5" fill="#334155">40→60</text>
+<rect x="915.00" y="512.00" width="14.0" height="0.50" rx="2" fill="#2563eb"/>
+<rect x="933.00" y="512.00" width="14.0" height="51.16" rx="2" fill="#059669"/>
+<rect x="951.00" y="512.00" width="14.0" height="47.13" rx="2" fill="#d97706"/>
+<text x="940.00" y="646.00" text-anchor="middle" font-size="10.5" fill="#334155">60→80</text>
+<text x="622.00" y="545.82" text-anchor="middle" font-size="8.5" fill="#334155">−0.541</text>
+<text x="640.00" y="564.87" text-anchor="middle" font-size="8.5" fill="#334155">−0.974</text>
+<text x="658.00" y="582.69" text-anchor="middle" font-size="8.5" fill="#334155">−1.152</text>
+<text x="722.00" y="546.70" text-anchor="middle" font-size="8.5" fill="#334155">−0.561</text>
+<text x="740.00" y="561.25" text-anchor="middle" font-size="8.5" fill="#334155">−0.892</text>
+<text x="758.00" y="574.13" text-anchor="middle" font-size="8.5" fill="#334155">−1.185</text>
+<text x="822.00" y="545.77" text-anchor="middle" font-size="8.5" fill="#334155">−0.540</text>
+<text x="840.00" y="563.33" text-anchor="middle" font-size="8.5" fill="#334155">−0.712</text>
+<text x="858.00" y="619.28" text-anchor="middle" font-size="8.5" fill="#334155">−2.211</text>
+<text x="922.00" y="522.50" text-anchor="middle" font-size="8.5" fill="#334155">−0.007</text>
+<text x="940.00" y="573.16" text-anchor="middle" font-size="8.5" fill="#334155">−1.163</text>
+<text x="958.00" y="589.13" text-anchor="middle" font-size="8.5" fill="#334155">−1.071</text>
+<text x="990" y="406" text-anchor="end" font-size="10" fill="#64748b">单位：张/h</text>
+</svg></figure><h2>增量汇总表（后一档 − 前一档）</h2><h3>端到端 e2e 增量（s）</h3><div class="table-wrap"><table><tr><th>维度</th><th class="num">0→20</th><th class="num">20→40</th><th class="num">40→60</th><th class="num">60→80</th></tr><tr><td>CPU</td><td class="num">+8.2</td><td class="num">+9.2</td><td class="num">+9.5</td><td class="num">+0.1</td></tr><tr><td>GPU</td><td class="num">+15.2</td><td class="num">+15.8</td><td class="num">+14.2</td><td class="num">+26.8</td></tr><tr><td>带宽</td><td class="num">+18.2</td><td class="num">+22.1</td><td class="num">+53.7</td><td class="num">+34.5</td></tr></table></div><h3>去噪单步均值 denoise_step_s 增量（s）</h3><div class="table-wrap"><table><tr><th>维度</th><th class="num">0→20</th><th class="num">20→40</th><th class="num">40→60</th><th class="num">60→80</th></tr><tr><td>CPU</td><td class="num">+0.39</td><td class="num">+0.47</td><td class="num">+0.49</td><td class="num">−0.01</td></tr><tr><td>GPU</td><td class="num">+0.74</td><td class="num">+0.82</td><td class="num">+0.69</td><td class="num">+1.30</td></tr><tr><td>带宽</td><td class="num">+0.88</td><td class="num">+1.12</td><td class="num">+2.66</td><td class="num">+1.68</td></tr></table></div><h3>去噪单步 p50 增量（s）</h3><div class="table-wrap"><table><tr><th>维度</th><th class="num">0→20</th><th class="num">20→40</th><th class="num">40→60</th><th class="num">60→80</th></tr><tr><td>CPU</td><td class="num">+0.40</td><td class="num">+0.49</td><td class="num">+0.47</td><td class="num">−0.06</td></tr><tr><td>GPU</td><td class="num">+0.74</td><td class="num">+0.81</td><td class="num">+0.69</td><td class="num">+1.30</td></tr><tr><td>带宽</td><td class="num">+0.86</td><td class="num">+1.14</td><td class="num">+2.66</td><td class="num">+1.68</td></tr></table></div><h3>去噪单步 p95 增量（s）</h3><div class="table-wrap"><table><tr><th>维度</th><th class="num">0→20</th><th class="num">20→40</th><th class="num">40→60</th><th class="num">60→80</th></tr><tr><td>CPU</td><td class="num">+0.43</td><td class="num">+0.54</td><td class="num">+0.63</td><td class="num">−0.03</td></tr><tr><td>GPU</td><td class="num">+0.74</td><td class="num">+0.82</td><td class="num">+0.71</td><td class="num">+1.31</td></tr><tr><td>带宽</td><td class="num">+0.97</td><td class="num">+1.05</td><td class="num">+2.72</td><td class="num">+1.74</td></tr></table></div><h3>首步 first_step_s 增量（s）</h3><div class="table-wrap"><table><tr><th>维度</th><th class="num">0→20</th><th class="num">20→40</th><th class="num">40→60</th><th class="num">60→80</th></tr><tr><td>CPU</td><td class="num">+0.30</td><td class="num">+0.66</td><td class="num">+0.35</td><td class="num">+0.14</td></tr><tr><td>GPU</td><td class="num">+0.70</td><td class="num">+0.85</td><td class="num">+0.55</td><td class="num">+1.20</td></tr><tr><td>带宽</td><td class="num">+0.86</td><td class="num">+1.08</td><td class="num">+2.63</td><td class="num">+1.91</td></tr></table></div><h3>VAE 解码 vae_decode_s 增量（s）</h3><div class="table-wrap"><table><tr><th>维度</th><th class="num">0→20</th><th class="num">20→40</th><th class="num">40→60</th><th class="num">60→80</th></tr><tr><td>CPU</td><td class="num">+0.39</td><td class="num">−0.27</td><td class="num">−0.23</td><td class="num">+0.23</td></tr><tr><td>GPU</td><td class="num">+0.45</td><td class="num">−0.44</td><td class="num">+0.45</td><td class="num">+0.62</td></tr><tr><td>带宽</td><td class="num">+0.48</td><td class="num">−0.28</td><td class="num">+0.41</td><td class="num">+0.62</td></tr></table></div><h3>张/小时 images_per_hour 增量（张/h）</h3><div class="table-wrap"><table><tr><th>维度</th><th class="num">0→20</th><th class="num">20→40</th><th class="num">40→60</th><th class="num">60→80</th></tr><tr><td>CPU</td><td class="num">−0.541</td><td class="num">−0.561</td><td class="num">−0.540</td><td class="num">−0.007</td></tr><tr><td>GPU</td><td class="num">−0.974</td><td class="num">−0.892</td><td class="num">−0.712</td><td class="num">−1.163</td></tr><tr><td>带宽</td><td class="num">−1.152</td><td class="num">−1.185</td><td class="num">−2.211</td><td class="num">−1.071</td></tr></table></div><h3>MP/小时 megapixels_per_hour 增量（MP/h）</h3><div class="table-wrap"><table><tr><th>维度</th><th class="num">0→20</th><th class="num">20→40</th><th class="num">40→60</th><th class="num">60→80</th></tr><tr><td>CPU</td><td class="num">−0.568</td><td class="num">−0.589</td><td class="num">−0.566</td><td class="num">−0.008</td></tr><tr><td>GPU</td><td class="num">−1.022</td><td class="num">−0.935</td><td class="num">−0.747</td><td class="num">−1.219</td></tr><tr><td>带宽</td><td class="num">−1.208</td><td class="num">−1.242</td><td class="num">−2.318</td><td class="num">−1.123</td></tr></table></div><h2>CPU 资源竞争</h2><h3>各档位均值</h3><div class="table-wrap"><table><tr><th>指标</th><th class="num">0（基线）</th><th class="num">20</th><th class="num">40</th><th class="num">60</th><th>80</th><th>单位</th></tr><tr><td>端到端 e2e</td><td class="num">229.8</td><td class="num">238.1</td><td class="num">247.2</td><td class="num">256.8</td><td>256.9</td><td>s</td></tr><tr><td>去噪单步均值 denoise_step_s</td><td class="num">11.36</td><td class="num">11.75</td><td class="num">12.21</td><td class="num">12.70</td><td>12.69</td><td>s</td></tr><tr><td>去噪单步 p50</td><td class="num">11.36</td><td class="num">11.76</td><td class="num">12.25</td><td class="num">12.72</td><td>12.66</td><td>s</td></tr><tr><td>去噪单步 p95</td><td class="num">11.41</td><td class="num">11.83</td><td class="num">12.38</td><td class="num">13.01</td><td>12.97</td><td>s</td></tr><tr><td>首步 first_step_s</td><td class="num">11.23</td><td class="num">11.53</td><td class="num">12.20</td><td class="num">12.54</td><td>12.69</td><td>s</td></tr><tr><td>VAE 解码 vae_decode_s</td><td class="num">2.48</td><td class="num">2.87</td><td class="num">2.60</td><td class="num">2.37</td><td>2.60</td><td>s</td></tr><tr><td>张/小时 images_per_hour</td><td class="num">15.664</td><td class="num">15.122</td><td class="num">14.561</td><td class="num">14.021</td><td>14.013</td><td>张/h</td></tr><tr><td>MP/小时 megapixels_per_hour</td><td class="num">16.425</td><td class="num">15.857</td><td class="num">15.268</td><td class="num">14.702</td><td>14.694</td><td>MP/h</td></tr><tr><td>整机 CPU used%</td><td class="num">12.8</td><td class="num">20.2</td><td class="num">40.5</td><td class="num">60.4</td><td>80.2</td><td>%</td></tr><tr><td>GPU HW active residency</td><td class="num">99.5</td><td class="num">99.4</td><td class="num">99.6</td><td class="num">99.6</td><td>99.5</td><td>%</td></tr><tr><td>GPU 频率</td><td class="num">1371</td><td class="num">1283</td><td class="num">1202</td><td class="num">1138</td><td>1130</td><td>MHz</td></tr><tr><td>GPU 功耗</td><td class="num">23792</td><td class="num">20718</td><td class="num">17710</td><td class="num">15729</td><td>15498</td><td>mW</td></tr><tr><td>内存 used</td><td class="num">42.6</td><td class="num">42.5</td><td class="num">42.6</td><td class="num">42.4</td><td>42.6</td><td>GiB</td></tr><tr><td>available 最低</td><td class="num">13.3</td><td class="num">12.3</td><td class="num">17.0</td><td class="num">17.9</td><td>18.2</td><td>GiB</td></tr><tr><td>compressor 峰值</td><td class="num">13.5</td><td class="num">15.3</td><td class="num">15.1</td><td class="num">9.9</td><td>7.6</td><td>GiB</td></tr><tr><td>swap 增量</td><td class="num">0</td><td class="num">1</td><td class="num">1</td><td class="num">1</td><td>1</td><td>MiB</td></tr><tr><td>stressor 达成 CPU%</td><td class="num">—</td><td class="num">19.9</td><td class="num">40.1</td><td class="num">60.0</td><td>80.0</td><td>%</td></tr></table></div><h3>相邻档位增量（后一档 − 前一档）</h3><div class="table-wrap"><table><tr><th>指标</th><th class="num">0→20</th><th class="num">20→40</th><th class="num">40→60</th><th>60→80</th><th>单位</th></tr><tr><td>端到端 e2e</td><td class="num">+8.2</td><td class="num">+9.2</td><td class="num">+9.5</td><td>+0.1</td><td>s</td></tr><tr><td>去噪单步均值 denoise_step_s</td><td class="num">+0.39</td><td class="num">+0.47</td><td class="num">+0.49</td><td>−0.01</td><td>s</td></tr><tr><td>去噪单步 p50</td><td class="num">+0.40</td><td class="num">+0.49</td><td class="num">+0.47</td><td>−0.06</td><td>s</td></tr><tr><td>去噪单步 p95</td><td class="num">+0.43</td><td class="num">+0.54</td><td class="num">+0.63</td><td>−0.03</td><td>s</td></tr><tr><td>首步 first_step_s</td><td class="num">+0.30</td><td class="num">+0.66</td><td class="num">+0.35</td><td>+0.14</td><td>s</td></tr><tr><td>VAE 解码 vae_decode_s</td><td class="num">+0.39</td><td class="num">−0.27</td><td class="num">−0.23</td><td>+0.23</td><td>s</td></tr><tr><td>张/小时 images_per_hour</td><td class="num">−0.541</td><td class="num">−0.561</td><td class="num">−0.540</td><td>−0.007</td><td>张/h</td></tr><tr><td>MP/小时 megapixels_per_hour</td><td class="num">−0.568</td><td class="num">−0.589</td><td class="num">−0.566</td><td>−0.008</td><td>MP/h</td></tr><tr><td>整机 CPU used%</td><td class="num">+7.3</td><td class="num">+20.3</td><td class="num">+19.8</td><td>+19.9</td><td>%</td></tr><tr><td>GPU HW active residency</td><td class="num">−0.1</td><td class="num">+0.2</td><td class="num">+0.0</td><td>−0.1</td><td>%</td></tr><tr><td>GPU 频率</td><td class="num">−87</td><td class="num">−81</td><td class="num">−64</td><td>−8</td><td>MHz</td></tr><tr><td>GPU 功耗</td><td class="num">−3074</td><td class="num">−3008</td><td class="num">−1981</td><td>−230</td><td>mW</td></tr><tr><td>内存 used</td><td class="num">−0.1</td><td class="num">+0.1</td><td class="num">−0.2</td><td>+0.2</td><td>GiB</td></tr><tr><td>available 最低</td><td class="num">−1.0</td><td class="num">+4.7</td><td class="num">+0.9</td><td>+0.3</td><td>GiB</td></tr><tr><td>compressor 峰值</td><td class="num">+1.7</td><td class="num">−0.2</td><td class="num">−5.2</td><td>−2.3</td><td>GiB</td></tr><tr><td>swap 增量</td><td class="num">+1</td><td class="num">−0</td><td class="num">+1</td><td>−0</td><td>MiB</td></tr><tr><td>stressor 达成 CPU%</td><td class="num">—</td><td class="num">+20.2</td><td class="num">+19.9</td><td>+19.9</td><td>%</td></tr></table></div><h2>GPU 资源竞争</h2><h3>各档位均值</h3><div class="table-wrap"><table><tr><th>指标</th><th class="num">0（基线）</th><th class="num">20</th><th class="num">40</th><th class="num">60</th><th>80</th><th>单位</th></tr><tr><td>端到端 e2e</td><td class="num">229.8</td><td class="num">245.1</td><td class="num">260.9</td><td class="num">275.1</td><td>301.9</td><td>s</td></tr><tr><td>去噪单步均值 denoise_step_s</td><td class="num">11.36</td><td class="num">12.09</td><td class="num">12.91</td><td class="num">13.60</td><td>14.90</td><td>s</td></tr><tr><td>去噪单步 p50</td><td class="num">11.36</td><td class="num">12.10</td><td class="num">12.91</td><td class="num">13.60</td><td>14.90</td><td>s</td></tr><tr><td>去噪单步 p95</td><td class="num">11.41</td><td class="num">12.15</td><td class="num">12.97</td><td class="num">13.69</td><td>15.00</td><td>s</td></tr><tr><td>首步 first_step_s</td><td class="num">11.23</td><td class="num">11.94</td><td class="num">12.78</td><td class="num">13.34</td><td>14.54</td><td>s</td></tr><tr><td>VAE 解码 vae_decode_s</td><td class="num">2.48</td><td class="num">2.93</td><td class="num">2.48</td><td class="num">2.93</td><td>3.55</td><td>s</td></tr><tr><td>张/小时 images_per_hour</td><td class="num">15.664</td><td class="num">14.689</td><td class="num">13.797</td><td class="num">13.085</td><td>11.923</td><td>张/h</td></tr><tr><td>MP/小时 megapixels_per_hour</td><td class="num">16.425</td><td class="num">15.403</td><td class="num">14.468</td><td class="num">13.721</td><td>12.502</td><td>MP/h</td></tr><tr><td>整机 CPU used%</td><td class="num">12.8</td><td class="num">13.1</td><td class="num">13.1</td><td class="num">13.1</td><td>13.2</td><td>%</td></tr><tr><td>GPU HW active residency</td><td class="num">99.5</td><td class="num">99.5</td><td class="num">99.8</td><td class="num">99.8</td><td>99.9</td><td>%</td></tr><tr><td>GPU 频率</td><td class="num">1371</td><td class="num">1369</td><td class="num">1359</td><td class="num">1343</td><td>1299</td><td>MHz</td></tr><tr><td>GPU 功耗</td><td class="num">23792</td><td class="num">23681</td><td class="num">23332</td><td class="num">22819</td><td>21493</td><td>mW</td></tr><tr><td>内存 used</td><td class="num">42.6</td><td class="num">42.5</td><td class="num">42.5</td><td class="num">42.6</td><td>42.4</td><td>GiB</td></tr><tr><td>available 最低</td><td class="num">13.3</td><td class="num">11.4</td><td class="num">16.6</td><td class="num">11.4</td><td>11.2</td><td>GiB</td></tr><tr><td>compressor 峰值</td><td class="num">13.5</td><td class="num">15.1</td><td class="num">9.0</td><td class="num">16.0</td><td>17.8</td><td>GiB</td></tr><tr><td>swap 增量</td><td class="num">0</td><td class="num">11</td><td class="num">0</td><td class="num">2</td><td>3</td><td>MiB</td></tr><tr><td>压测器窗口 effUtil Σ(f_i×r_i)/f_max（启动→首请求）</td><td class="num">13.3</td><td class="num">13.9</td><td class="num">31.6</td><td class="num">43.2</td><td>73.0</td><td>%</td></tr><tr><td>stressor gpu_duty（门控常量）</td><td class="num">—</td><td class="num">0.20</td><td class="num">0.40</td><td class="num">0.60</td><td>0.80</td><td>duty</td></tr></table></div><h3>相邻档位增量（后一档 − 前一档）</h3><div class="table-wrap"><table><tr><th>指标</th><th class="num">0→20</th><th class="num">20→40</th><th class="num">40→60</th><th>60→80</th><th>单位</th></tr><tr><td>端到端 e2e</td><td class="num">+15.2</td><td class="num">+15.8</td><td class="num">+14.2</td><td>+26.8</td><td>s</td></tr><tr><td>去噪单步均值 denoise_step_s</td><td class="num">+0.74</td><td class="num">+0.82</td><td class="num">+0.69</td><td>+1.30</td><td>s</td></tr><tr><td>去噪单步 p50</td><td class="num">+0.74</td><td class="num">+0.81</td><td class="num">+0.69</td><td>+1.30</td><td>s</td></tr><tr><td>去噪单步 p95</td><td class="num">+0.74</td><td class="num">+0.82</td><td class="num">+0.71</td><td>+1.31</td><td>s</td></tr><tr><td>首步 first_step_s</td><td class="num">+0.70</td><td class="num">+0.85</td><td class="num">+0.55</td><td>+1.20</td><td>s</td></tr><tr><td>VAE 解码 vae_decode_s</td><td class="num">+0.45</td><td class="num">−0.44</td><td class="num">+0.45</td><td>+0.62</td><td>s</td></tr><tr><td>张/小时 images_per_hour</td><td class="num">−0.974</td><td class="num">−0.892</td><td class="num">−0.712</td><td>−1.163</td><td>张/h</td></tr><tr><td>MP/小时 megapixels_per_hour</td><td class="num">−1.022</td><td class="num">−0.935</td><td class="num">−0.747</td><td>−1.219</td><td>MP/h</td></tr><tr><td>整机 CPU used%</td><td class="num">+0.3</td><td class="num">−0.0</td><td class="num">+0.0</td><td>+0.1</td><td>%</td></tr><tr><td>GPU HW active residency</td><td class="num">+0.0</td><td class="num">+0.3</td><td class="num">+0.0</td><td>+0.1</td><td>%</td></tr><tr><td>GPU 频率</td><td class="num">−2</td><td class="num">−9</td><td class="num">−16</td><td>−45</td><td>MHz</td></tr><tr><td>GPU 功耗</td><td class="num">−111</td><td class="num">−350</td><td class="num">−513</td><td>−1326</td><td>mW</td></tr><tr><td>内存 used</td><td class="num">−0.1</td><td class="num">−0.0</td><td class="num">+0.1</td><td>−0.2</td><td>GiB</td></tr><tr><td>available 最低</td><td class="num">−1.8</td><td class="num">+5.1</td><td class="num">−5.2</td><td>−0.3</td><td>GiB</td></tr><tr><td>compressor 峰值</td><td class="num">+1.6</td><td class="num">−6.1</td><td class="num">+7.0</td><td>+1.8</td><td>GiB</td></tr><tr><td>swap 增量</td><td class="num">+11</td><td class="num">−11</td><td class="num">+2</td><td>+1</td><td>MiB</td></tr><tr><td>压测器窗口 effUtil Σ(f_i×r_i)/f_max（启动→首请求）</td><td class="num">+0.6</td><td class="num">+17.6</td><td class="num">+11.6</td><td>+29.9</td><td>%</td></tr><tr><td>stressor gpu_duty（门控常量）</td><td class="num">—</td><td class="num">+0.20</td><td class="num">+0.20</td><td>+0.20</td><td>duty</td></tr></table></div><h2>带宽竞争</h2><h3>各档位均值</h3><div class="table-wrap"><table><tr><th>指标</th><th class="num">0（基线）</th><th class="num">20</th><th class="num">40</th><th class="num">60</th><th>80</th><th>单位</th></tr><tr><td>端到端 e2e</td><td class="num">229.8</td><td class="num">248.1</td><td class="num">270.1</td><td class="num">323.9</td><td>358.4</td><td>s</td></tr><tr><td>去噪单步均值 denoise_step_s</td><td class="num">11.36</td><td class="num">12.23</td><td class="num">13.35</td><td class="num">16.01</td><td>17.69</td><td>s</td></tr><tr><td>去噪单步 p50</td><td class="num">11.36</td><td class="num">12.22</td><td class="num">13.36</td><td class="num">16.02</td><td>17.70</td><td>s</td></tr><tr><td>去噪单步 p95</td><td class="num">11.41</td><td class="num">12.38</td><td class="num">13.43</td><td class="num">16.15</td><td>17.89</td><td>s</td></tr><tr><td>首步 first_step_s</td><td class="num">11.23</td><td class="num">12.09</td><td class="num">13.18</td><td class="num">15.81</td><td>17.71</td><td>s</td></tr><tr><td>VAE 解码 vae_decode_s</td><td class="num">2.48</td><td class="num">2.96</td><td class="num">2.68</td><td class="num">3.09</td><td>3.71</td><td>s</td></tr><tr><td>张/小时 images_per_hour</td><td class="num">15.664</td><td class="num">14.512</td><td class="num">13.327</td><td class="num">11.116</td><td>10.045</td><td>张/h</td></tr><tr><td>MP/小时 megapixels_per_hour</td><td class="num">16.425</td><td class="num">15.217</td><td class="num">13.974</td><td class="num">11.656</td><td>10.533</td><td>MP/h</td></tr><tr><td>整机 CPU used%</td><td class="num">12.8</td><td class="num">17.0</td><td class="num">18.1</td><td class="num">24.5</td><td>29.5</td><td>%</td></tr><tr><td>GPU HW active residency</td><td class="num">99.5</td><td class="num">99.7</td><td class="num">99.8</td><td class="num">99.8</td><td>99.9</td><td>%</td></tr><tr><td>GPU 频率</td><td class="num">1371</td><td class="num">1363</td><td class="num">1341</td><td class="num">1180</td><td>1070</td><td>MHz</td></tr><tr><td>GPU 功耗</td><td class="num">23792</td><td class="num">22320</td><td class="num">20655</td><td class="num">17542</td><td>15458</td><td>mW</td></tr><tr><td>内存 used</td><td class="num">42.6</td><td class="num">42.7</td><td class="num">42.5</td><td class="num">42.6</td><td>42.7</td><td>GiB</td></tr><tr><td>available 最低</td><td class="num">13.3</td><td class="num">10.8</td><td class="num">17.2</td><td class="num">16.9</td><td>15.4</td><td>GiB</td></tr><tr><td>compressor 峰值</td><td class="num">13.5</td><td class="num">16.0</td><td class="num">16.2</td><td class="num">16.8</td><td>6.3</td><td>GiB</td></tr><tr><td>swap 增量</td><td class="num">0</td><td class="num">3</td><td class="num">3</td><td class="num">0</td><td>1</td><td>MiB</td></tr><tr><td>实测带宽</td><td class="num">—</td><td class="num">27.0</td><td class="num">64.8</td><td class="num">118.3</td><td>152.9</td><td>GB/s</td></tr><tr><td>带宽占比率(实测/307)</td><td class="num">—</td><td class="num">8.8</td><td class="num">21.1</td><td class="num">38.5</td><td>49.8</td><td>%</td></tr></table></div><h3>相邻档位增量（后一档 − 前一档）</h3><div class="table-wrap"><table><tr><th>指标</th><th class="num">0→20</th><th class="num">20→40</th><th class="num">40→60</th><th>60→80</th><th>单位</th></tr><tr><td>端到端 e2e</td><td class="num">+18.2</td><td class="num">+22.1</td><td class="num">+53.7</td><td>+34.5</td><td>s</td></tr><tr><td>去噪单步均值 denoise_step_s</td><td class="num">+0.88</td><td class="num">+1.12</td><td class="num">+2.66</td><td>+1.68</td><td>s</td></tr><tr><td>去噪单步 p50</td><td class="num">+0.86</td><td class="num">+1.14</td><td class="num">+2.66</td><td>+1.68</td><td>s</td></tr><tr><td>去噪单步 p95</td><td class="num">+0.97</td><td class="num">+1.05</td><td class="num">+2.72</td><td>+1.74</td><td>s</td></tr><tr><td>首步 first_step_s</td><td class="num">+0.86</td><td class="num">+1.08</td><td class="num">+2.63</td><td>+1.91</td><td>s</td></tr><tr><td>VAE 解码 vae_decode_s</td><td class="num">+0.48</td><td class="num">−0.28</td><td class="num">+0.41</td><td>+0.62</td><td>s</td></tr><tr><td>张/小时 images_per_hour</td><td class="num">−1.152</td><td class="num">−1.185</td><td class="num">−2.211</td><td>−1.071</td><td>张/h</td></tr><tr><td>MP/小时 megapixels_per_hour</td><td class="num">−1.208</td><td class="num">−1.242</td><td class="num">−2.318</td><td>−1.123</td><td>MP/h</td></tr><tr><td>整机 CPU used%</td><td class="num">+4.2</td><td class="num">+1.1</td><td class="num">+6.4</td><td>+5.1</td><td>%</td></tr><tr><td>GPU HW active residency</td><td class="num">+0.2</td><td class="num">+0.1</td><td class="num">+0.1</td><td>+0.1</td><td>%</td></tr><tr><td>GPU 频率</td><td class="num">−8</td><td class="num">−22</td><td class="num">−160</td><td>−110</td><td>MHz</td></tr><tr><td>GPU 功耗</td><td class="num">−1472</td><td class="num">−1665</td><td class="num">−3113</td><td>−2084</td><td>mW</td></tr><tr><td>内存 used</td><td class="num">+0.1</td><td class="num">−0.1</td><td class="num">+0.0</td><td>+0.1</td><td>GiB</td></tr><tr><td>available 最低</td><td class="num">−2.5</td><td class="num">+6.4</td><td class="num">−0.3</td><td>−1.5</td><td>GiB</td></tr><tr><td>compressor 峰值</td><td class="num">+2.4</td><td class="num">+0.2</td><td class="num">+0.6</td><td>−10.5</td><td>GiB</td></tr><tr><td>swap 增量</td><td class="num">+3</td><td class="num">−0</td><td class="num">−2</td><td>+0</td><td>MiB</td></tr><tr><td>实测带宽</td><td class="num">—</td><td class="num">+37.8</td><td class="num">+53.5</td><td>+34.6</td><td>GB/s</td></tr><tr><td>带宽占比率(实测/307)</td><td class="num">—</td><td class="num">+12.3</td><td class="num">+17.4</td><td>+11.3</td><td>%</td></tr></table></div><h2>备注</h2><ul><li>按口径要求本报告不纳入 <code>text_encode_s</code>（量级小，且与 <code>first_step_s</code> 的计时分界存在漂移，单独解读易得出错误趋势，详见全量报告）；<code>first_step_s</code> 增量含少量计时分界漂移成分。</li><li>生图「启动 → 首请求」窗口终点取预热首条 <code>started_at_epoch</code>（与文本/视频线 <code>runtime.json</code> 同口径：预热与生成之前），窗口内只有 stressor 负载，effUtil 随 duty 单调上升、可跨线对比；旧版曾以首条正式记录为终点、窗口含预热生成致 residency 饱和失去单调性，已修正。</li><li><code>effUtil</code> 是频率加权值（≈ 窗口 residency × 等效频率 / f_max），不是纯 duty 读数：本轮 GPU stressor 为 compute 纯算力内核（功耗高），等效频率随 duty 上升而下压，斜率低于 duty；但 residency 随 duty 单调上升，effUtil 仍逐档递增。</li><li>GPU 档的 <code>stressor gpu_duty</code> 是门控常量（每档 +0.20），不是实测 GPU 算力占用；Apple Silicon 没有 ALU 占用率计数器，压测实际占走多少算力本轮无法验证。</li><li>带宽档实测只到名义目标的 44% / 53% / 64% / 62%（占 307 GB/s 理论值的 8.8% / 21.1% / 38.5% / 49.8%），档位标签高估了实际带宽压力。</li><li><code>swap 增量</code> 是生成窗口内 <code>swap used</code> 的末值 − 首值，不是整档的 sysmem 差分。</li></ul><div class="footer">数据源：/Users/augustus/Desktop/Huawei/Qwen-Image 20B /4bit/stress_sweep_t2i_full13_postreboot_20261226_104742 ｜ 图表为内联 SVG。</div></div></body>
+</html>

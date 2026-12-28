@@ -493,6 +493,36 @@ class _T2iSweepResidentMixin:
             self.assertEqual(pw[key], unit[key], key)
         self.assertIn("[prewarm] ok", self._run_log())
 
+    def test_prewarm_n_limits_prewarm_manifest_and_warmup(self):
+        """PREWARM_N=1：预热条只跑清单首题（warmup=0），正式档参数不受影响。"""
+        r = self._run(PREWARM="1", PREWARM_N="1")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        calls = self._bench_calls()
+        self.assertEqual(len(calls), 2)   # prewarm + baseline_0
+        pw = self._opts(calls[0])
+        unit = self._opts(calls[1])
+        self.assertIn("/prewarm/bench", pw["--out"])
+        self.assertTrue(pw["--manifest"].endswith("/prewarm/manifest_prewarm.jsonl"), pw["--manifest"])
+        self.assertEqual(pw["--warmup"], "0")
+        # 预热清单 = 原清单首行
+        pw_manifest = Path(pw["--manifest"]).read_text(encoding="utf-8").splitlines()
+        self.assertEqual(pw_manifest, [self.manifest.read_text(encoding="utf-8").splitlines()[0]])
+        # 正式档不受影响
+        self.assertEqual(unit["--warmup"], "1")
+        self.assertEqual(unit["--manifest"], str(self.manifest))
+        # 其余口径参数仍完全同参
+        for key in ("--model-path", "--quant", "--resolution", "--steps", "--guidance",
+                    "--scheduler", "--negative-prompt", "--batch-size"):
+            self.assertEqual(pw[key], unit[key], key)
+        env = json.loads((self._out_dir() / "env.json").read_text(encoding="utf-8"))
+        self.assertEqual(env["params"]["prewarm_n"], "1")
+        self.assertIn("[prewarm] ok", self._run_log())
+
+    def test_prewarm_n_rejects_non_positive_integer(self):
+        r = self._run(PREWARM="1", PREWARM_N="0")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("PREWARM_N", r.stderr)
+
     def test_gate_default_relaxed_to_12_in_resident(self):
         r = self._run()
         self.assertEqual(r.returncode, 0, r.stderr)

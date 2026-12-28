@@ -19,8 +19,9 @@
   - 预热条落在 <root>/prewarm/，不是 <dim>_<tier>/ 单元，天然不计入报告。
   - prefill 侧主判据 = text_encode_plus_first_step_s（逐张 text_encode_s + first_step_s 后取均值）。
     两个组成项的计时分界点是 mflux call_before_loop 回调，MLX 惰性求值 + mmap 换入使
-    同一笔开销落在哪个区间随机 → 实测两者 Pearson r ≈ −0.83，单独解读会得出错误趋势，
-    故 HTML 不再单独展示组成项（图与敏感度行均已移除）；组成项均值仅保留在 metrics JSON
+    同一笔开销落在哪个区间随机 → 实测两者 Pearson r ≈ −0.83，单独解读会得出错误趋势。
+    2026-12-28 应用户要求，生图 HTML 以〔组成项〕标记单独展示两组成项图（分界漂移警告保留，
+    趋势判读以合计图为准）；敏感度行仍只排主判据；组成项均值保留在 metrics JSON
     的 segments 里供追溯。
   - 图表：端到端耗时 + 其它关键指标（text_encode_plus_first_step_s / denoise_step_s /
     video_sec_per_hour）各一张「vs 档位」折线图，口径与端到端图一致（三条折线 + 0% baseline 点）；
@@ -148,7 +149,8 @@ def _monitor_means(mdir: Path) -> Dict[str, Any]:
             gpu_eff.append(float(g["gpu_effective_utilization_percent"]))
         if _finite(g.get("gpu_max_freq_mhz")):
             gpu_max_freq.append(float(g["gpu_max_freq_mhz"]))
-        # GPU 空闲窗口（文本编码等）：记录此时功耗与各 CPU 簇活跃度，作为「该阶段跑在 CPU」的证据
+        # GPU 空闲窗口：记录此时功耗与各 CPU 簇活跃度。注意：空闲窗口多来自启动/图间隙/冷却，
+        # 不能归因到文本编码阶段，更不能据此推断编码执行设备（2026-12-28 修正）。
         if _finite(g.get("gpu_usage_percent")) and float(g["gpu_usage_percent"]) < GPU_IDLE_RESIDENCY_PCT:
             if _finite(g.get("gpu_power_mw")):
                 gpu_idle_power.append(float(g["gpu_power_mw"]))
@@ -1029,6 +1031,14 @@ def build_html(units: List[Dict[str, Any]], task: str, run_id: str, out_html: Pa
          lambda u: u.get("video_sec_per_hour"), "video_sec_per_hour (秒视频/小时)", lambda v: f"{v:.3f} s/h"),
     ]
     if task == "t2i":
+        # 〔组成项〕单独趋势图（2026-12-28 应用户要求加回）：计时分界漂移（r≈−0.83）使
+        # 单指标趋势不可靠，标题带〔组成项〕标记，判读以合计图为准（警告见 metric_note）。
+        extra_specs[1:1] = [
+            ("〔组成项〕文本编码 text_encode_s vs 档位（CPU / GPU / 带宽，0% = 无压测对照）",
+             lambda u: u["segments"].get("text_encode_s"), "text_encode_s (s)", lambda v: f"{v:.3f} s"),
+            ("〔组成项〕首步耗时 first_step_s vs 档位（CPU / GPU / 带宽，0% = 无压测对照）",
+             lambda u: u["segments"].get("first_step_s"), "first_step_s (s)", lambda v: f"{v:.2f} s"),
+        ]
         # 生图专属：生成一张图需要多久（= 该档成功记录 end_to_end_s 均值，与核心图同值，
         # 便于在本节与合计/去噪图并排对照）；t2v 无此图（video_sec_per_hour 全 N/A 自动不出）。
         extra_specs.append(
@@ -1139,51 +1149,8 @@ def build_html(units: List[Dict[str, Any]], task: str, run_id: str, out_html: Pa
     def _val(v: Any, nd: int = 1, unit: str = "") -> Optional[str]:
         return f"{float(v):.{nd}f}{unit}" if _finite(v) else None
 
-    def _rel_vals(res: str, getter) -> List[float]:
-        """该资源各档相对 baseline 的增幅（%）。"""
-        if base_unit is None:
-            return []
-        b = getter(base_unit)
-        if not _finite(b) or float(b) == 0:
-            return []
-        return [(float(getter(u)) / float(b) - 1.0) * 100.0
-                for u in by_res[res] if _finite(getter(u))]
-
-    def _rel_txt(getter) -> str:
-        parts = []
-        for r in ("cpu", "gpu", "bandwidth"):
-            txt = _rng(_rel_vals(r, getter), 1, "%")
-            if txt:
-                parts.append(f"{RESOURCE_LABEL[r]} {txt}")
-        return "；".join(parts)
-
     def _callout(kind: str, title: str, text: str) -> str:
         return f'<div class="callout {kind}"><b>{title}</b>{text}</div>' if text else ""
-
-    # (1) 文本编码实际跑在 CPU 上：编码窗口 GPU 空闲、CPU 簇活跃
-    enc_txt = ""
-    enc_min = _val(base_mon.get("gpu_usage_pct_min"), 1, "%")
-    if base_unit is not None and enc_min:
-        bits = [f"baseline 的文本编码窗口（单元起始阶段）GPU active residency 最低仅 {enc_min}、"
-                f"GPU 功耗 {_val(base_mon.get('gpu_idle_power_mw'), 0, ' mW') or 'N/A'}（≈ 空闲）"]
-        idle_clusters = base_mon.get("gpu_idle_cpu_clusters") or {}
-        cluster_txt = "、".join(f"{k} {float(v):.0f}%"
-                               for k, v in sorted(idle_clusters.items()) if _finite(v))
-        if cluster_txt:
-            bits.append(f"同期 CPU 簇活跃度 {cluster_txt}")
-        enc_name = "Qwen2.5-VL" if task == "t2i" else "UMT5"
-        txt = "，".join(bits) + f" → <b>{enc_name} 文本编码实际在 CPU 上执行</b>"
-        enc_getter = lambda u: u["segments"].get("text_encode_plus_first_step_s")
-        enc_rel = _rel_txt(enc_getter)
-        if enc_rel:
-            txt += f"；<code>text_encode_plus_first_step_s</code>（含 CPU 编码与 GPU 首步）相对 baseline 的增幅：{enc_rel}"
-            cpu_max = max(_rel_vals("cpu", enc_getter), default=None)
-            gpu_max = max(_rel_vals("gpu", enc_getter), default=None)
-            if cpu_max is not None and gpu_max is not None and cpu_max > gpu_max:
-                txt += "（CPU 争用比 GPU duty 更敏感）"
-        txt += "。GPU / 带宽档该窗口的 GPU 活跃度主要来自 stressor 自身，不代表模型。"
-        enc_txt = txt
-
 
     res_all = [u["monitor"].get("gpu_usage_pct") for u in units]
 
@@ -1257,12 +1224,11 @@ def build_html(units: List[Dict[str, Any]], task: str, run_id: str, out_html: Pa
         sample_txt += "<code>video_sec_per_hour</code> 与 e2e 完全共线（单调反比），不构成独立证据。"
     sample_note = _callout("info", "样本量与指标独立性：", sample_txt)
 
-    # (8) 跨阶段影响 + 文本编码在 CPU 上执行（进结论节）；三指标敏感度（进「其它关键指标」节末尾）
+    # (8) 跨阶段影响（进结论节）；三指标敏感度（进「其它关键指标」节末尾）
     cross_stage_note = _callout(
         "warn", "跨阶段影响（Apple Silicon 统一内存）：",
-        "<b>带宽竞争不仅影响 GPU 去噪阶段，也可能影响 CPU 执行的文本编码阶段。"
-        "对于 Apple Silicon 统一内存架构，CPU 和 GPU 的内存访问竞争具有跨计算阶段的影响。</b>")
-    enc_concl_note = _callout("info", "文本编码在 CPU 上执行：", enc_txt)
+        "<b>带宽竞争不仅影响去噪阶段，也影响文本编码与首步阶段——两者都需从统一内存流式读取权重。"
+        "对于 Apple Silicon 统一内存架构，内存访问竞争具有跨计算阶段的影响。</b>")
 
     # (9) 瓶颈排序精简结论（t2i 专属；百分比由本轮 step p50 中位实算，缺数据不输出）
     bottleneck_note = ""
@@ -1288,8 +1254,7 @@ def build_html(units: List[Dict[str, Any]], task: str, run_id: str, out_html: Pa
                     "info", "瓶颈排序（按最高档去噪步 p50 相对 baseline）：",
                     f"<b>{order_txt}</b>。batch=1 去噪每步全量流读权重、算术强度低，"
                     "<b>瓶颈在统一内存带宽而非算力</b>：带宽 stressor 直接抢占该通道；"
-                    "GPU 纯算力内核只抢时间片；CPU 与 GPU 去噪异步且预留 2 核，影响最小。"
-                    "换页 I/O 同走内存通道，带宽档劣化应视为上界。")
+                    "GPU 纯算力内核只抢时间片；CPU 与 GPU 去噪异步且预留 2 核，影响最小。")
 
     sens_metrics = (("text_encode_plus_first_step_s", "文本编码+首步总量（主判据）"),
                     ("denoise_step_s", "去噪单步"))
@@ -1297,11 +1262,11 @@ def build_html(units: List[Dict[str, Any]], task: str, run_id: str, out_html: Pa
     def _sens_reason(top_key: str, res: str) -> str:
         if top_key == "text_encode_plus_first_step_s":
             if res == "bandwidth":
-                return ("预填充 = 文本编码（CPU）+ 首步（GPU），两者都要流式读取权重，"
+                return ("预填充 = 文本编码 + 首步，两者都要流式读取权重，"
                         "与 stressor 争用同一内存通道 → 跨阶段影响")
-            return "预填充跨 CPU（编码）与 GPU（首步）两个阶段，受资源争用与内存换页共同影响"
+            return "预填充含文本编码与首步两个阶段，受资源争用影响"
         return ("首步与去噪在 GPU 上执行，stressor 抢 GPU 时间片与内存带宽；"
-                "文本编码在 CPU 上执行，受影响小")
+                "文本编码耗时占比小，受影响小")
 
     sens_note = ""
     if base_unit is not None:
@@ -1372,7 +1337,9 @@ def build_html(units: List[Dict[str, Any]], task: str, run_id: str, out_html: Pa
                              '<b>单张生成耗时</b> = 该档全部成功记录 <code>end_to_end_s</code> 的均值'
                              '（含文本编码、20 步去噪、VAE 解码与落盘；与第三节核心图同值，'
                              '便于与分段指标并排对照）。生图记录无 num_frames/fps，'
-                             '视频产出率不适用（N/A 不出图）。</div>')
+                             '视频产出率不适用（N/A 不出图）。'
+                             '〔组成项〕两图为 <code>text_encode_s</code> / <code>first_step_s</code> 单独趋势：'
+                             '计时分界漂移（见分段计时节警告），<b>趋势判读以合计图为准</b>。</div>')
         data_note = ('<div class="callout info"><b>数据口径：</b>端到端耗时 = 该档全部成功记录的 '
                      '<code>end_to_end_s</code> 均值；加载耗时取 <code>model_load_s</code>（mmap 惰性，'
                      '不代表真实换入代价）；条/分钟 = 60 / 端到端均值（单并发，一条 = 一张图）。'
@@ -1399,8 +1366,8 @@ def build_html(units: List[Dict[str, Any]], task: str, run_id: str, out_html: Pa
                     'call_after_loop</code>，in-loop 先 <code>mx.eval</code> 再取时间戳）与 3 个包装 hook；'
                     '<b><code>text_encode_plus_first_step_s</code> 对应文本线的 prefill 侧（主判据）</b>，'
                     '<code>denoise_step_p50/p95</code> 对应 decode 侧。'
-                    '组成项 <code>text_encode_s</code> / <code>first_step_s</code> 不再单独出图/列表'
-                    '（分界点漂移见上方口径说明），均值仅存 metrics JSON 供追溯。</p>')
+                    '组成项 <code>text_encode_s</code> / <code>first_step_s</code> 的单独趋势图见第四节'
+                    '（〔组成项〕标记，分界点漂移见上方口径说明），均值另存 metrics JSON 供追溯。</p>')
     else:
         data_note = '{data_note}'
         metric_note = '{metric_note}'
@@ -1453,7 +1420,6 @@ def build_html(units: List[Dict[str, Any]], task: str, run_id: str, out_html: Pa
 <h2>六、结论与注意事项</h2>
 {bottleneck_note}
 {cross_stage_note}
-{enc_concl_note}
 <div class="callout info"><b>样本量限制：</b>本轮共 {total} 题（{len(units)} 档位单元），单并发 batch=1；档位结论以端到端耗时趋势与分段计时为主。</div>
 <div class="callout info"><b>失败样本：</b>共 {total_fail} 条失败，明细见档位表错误摘要列；失败/超时显式记录，不静默丢弃。</div>
 {sample_note}

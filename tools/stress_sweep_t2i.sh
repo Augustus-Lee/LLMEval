@@ -85,6 +85,14 @@ SCHEDULER="${SCHEDULER:-linear}"
 NEGATIVE_PROMPT="${NEGATIVE_PROMPT:- }"     # 官方口径：单个空格
 BATCH="${BATCH:-1}"
 WARMUP="${WARMUP:-1}"                      # 每档进程内预热图张数（不计入统计）
+# 每张图后的清理策略（透传 bench --image-cleanup；resident 模式由服务端执行）：
+#   gc-cache（默认，现口径）= gc.collect() + mx.clear_cache()；gc = 只 gc；none = 不清理。
+#   A/B 用法：SWEEP_MODE=units UNITS="baseline 0" IMAGE_CLEANUP=gc ...
+IMAGE_CLEANUP="${IMAGE_CLEANUP:-gc-cache}"
+case "$IMAGE_CLEANUP" in
+  gc-cache|gc|none) : ;;
+  *) echo "[sweep] ERROR: IMAGE_CLEANUP=${IMAGE_CLEANUP}（可选 gc-cache / gc / none）" >&2; exit 1 ;;
+esac
 # 多张预热图各自的 prompt（逗号分隔，逐张轮换）。WARMUP>1 时必须互不相同：
 # mflux prompt_cache 键 = f"{prompt}|NEG|{negative}"（seed 不参与），重复 prompt 会让
 # 第 2 张起直接命中缓存、text_encode_s 变 0.00。留空则由 bench 用内置备用池补。
@@ -106,6 +114,14 @@ SERVER_PORT="${SERVER_PORT:-18092}"
 SERVER_URL="${SERVER_URL:-http://127.0.0.1:$SERVER_PORT}"
 SERVER_START_TIMEOUT_S="${SERVER_START_TIMEOUT_S:-600}"  # 等服务加载权重就绪的上限
 PREWARM="${PREWARM:-1}"                      # resident：sweep 级预热条（完全同参，不计档位）
+# PREWARM_N：预热条只跑清单前 N 题（warmup=0，共 N 张）；留空 = 完整预热条（WARMUP+全部清单题）。
+# 预热目的只是权重驻留+内核预热，档内另有 WARMUP 与 tier_is_warm 兜底；A/B 单档验证可用 PREWARM_N=1 省时。
+PREWARM_N="${PREWARM_N:-}"
+if [ -n "$PREWARM_N" ]; then
+  case "$PREWARM_N" in
+    *[!0-9]*|0) echo "[sweep] ERROR: PREWARM_N=${PREWARM_N}（须为正整数，留空=完整预热条）" >&2; exit 1 ;;
+  esac
+fi
 RESIDENT_WATCHDOG_INTERRUPT="${RESIDENT_WATCHDOG_INTERRUPT:-0}"  # 1 = 看门狗 POST /interrupt 中止当前张
 case "$RUNTIME_MODE" in
   in_process|resident) : ;;
@@ -380,7 +396,7 @@ sys.exit(1 if bad or not d.get("ok") else 0)'         "$(printf '{"model_path":"
     "$PY" tools/bench_t2i.py --manifest "$MANIFEST" --model-path "$MODEL_PATH" \
       --quant "$QUANT" --resolution "$RESOLUTION" --steps "$STEPS" --guidance "$GUIDANCE" \
       --scheduler "$SCHEDULER" --negative-prompt "$NEGATIVE_PROMPT" --batch-size "$BATCH" \
-      --warmup "$WARMUP" ${WARMUP_PROMPTS:+--warmup-prompts "$WARMUP_PROMPTS"} \
+      --warmup "$WARMUP" --image-cleanup "$IMAGE_CLEANUP" ${WARMUP_PROMPTS:+--warmup-prompts "$WARMUP_PROMPTS"} \
       --out "$OUT/_preflight" --dry-run \
       || { echo "[preflight] ERROR: bench dry-run 未通过（见上）" >&2; fail=1; }
   fi
@@ -393,12 +409,14 @@ if ! preflight; then
 fi
 
 # ---------------- 环境/口径快照 ----------------
-PARAMS_JSON=$(printf '{"quant":"%s","resolution":"%s","steps":%s,"guidance":%s,"scheduler":"%s","negative_prompt_len":%s,"batch":%s,"warmup":%s,"warm_first_step_ratio":%s,"warm_first_image_ratio":%s,"sweep_mode":"%s","cooldown_s":%s,"model_repo":"%s","model_revision":"%s","runtime_mode":"%s","server_url":"%s","prewarm":%s}' \
+PARAMS_JSON=$(printf '{"quant":"%s","resolution":"%s","steps":%s,"guidance":%s,"scheduler":"%s","negative_prompt_len":%s,"batch":%s,"warmup":%s,"warm_first_step_ratio":%s,"warm_first_image_ratio":%s,"sweep_mode":"%s","cooldown_s":%s,"model_repo":"%s","model_revision":"%s","runtime_mode":"%s","server_url":"%s","prewarm":%s,"prewarm_n":"%s","image_cleanup":"%s"}' \
   "$QUANT" "$RESOLUTION" "$STEPS" "$GUIDANCE" "$SCHEDULER" "${#NEGATIVE_PROMPT}" "$BATCH" "$WARMUP" \
   "$WARM_FIRST_STEP_RATIO" "$WARM_FIRST_IMAGE_RATIO" "$SWEEP_MODE" "$COOLDOWN_S" \
   "$MODEL_REPO" "$MODEL_REVISION" "$RUNTIME_MODE" \
   "$([ "$RUNTIME_MODE" = resident ] && printf '%s' "$SERVER_URL" || printf '')" \
-  "$([ "$RUNTIME_MODE" = resident ] && printf '%s' "$PREWARM" || printf '0')")
+  "$([ "$RUNTIME_MODE" = resident ] && printf '%s' "$PREWARM" || printf '0')" \
+  "${PREWARM_N:-full}" \
+  "$IMAGE_CLEANUP")
 HASH_FLAG=""; [ "$HASH_WEIGHTS" = "1" ] && HASH_FLAG="--hash-weights"
 if [ ! -f "$OUT/env.json" ]; then
   "$PY" tools/snapshot_t2i_env.py --out "$OUT/env.json" --repo "$REPO" \
@@ -412,8 +430,9 @@ fi
 
 # ---------------- bench 调用（每档唯一入口，保证 13 档参数完全一致）----------------
 run_bench() {
-  # 用法：run_bench <bench 输出目录> <live counters 文件> <日志文件>
+  # 用法：run_bench <bench 输出目录> <live counters 文件> <日志文件> [manifest 覆盖] [warmup 覆盖]
   local out_dir="$1" counters="$2" log_file="$3"
+  local manifest="${4:-$MANIFEST}" warmup="${5:-$WARMUP}"
   local extra=""
   [ -n "$MODEL_REVISION" ] && extra="$extra --model-revision $MODEL_REVISION"
   # WARMUP_PROMPTS 含空格，必须整体引号传递；留空则不传（bench 用内置池）
@@ -422,7 +441,7 @@ run_bench() {
   local server_arg=""
   [ "$RUNTIME_MODE" = "resident" ] && server_arg="--server-url $SERVER_URL"
   "$PY" tools/bench_t2i.py \
-    --manifest "$MANIFEST" \
+    --manifest "$manifest" \
     --model-path "$MODEL_PATH" \
     --model-repo "$MODEL_REPO" \
     $extra \
@@ -433,7 +452,8 @@ run_bench() {
     --scheduler "$SCHEDULER" \
     --negative-prompt "$NEGATIVE_PROMPT" \
     --batch-size "$BATCH" \
-    --warmup "$WARMUP" \
+    --warmup "$warmup" \
+    --image-cleanup "$IMAGE_CLEANUP" \
     $warmup_prompts_arg \
     --warm-first-step-ratio "$WARM_FIRST_STEP_RATIO" \
     --warm-first-image-ratio "$WARM_FIRST_IMAGE_RATIO" \
@@ -453,8 +473,13 @@ if [ "$RUNTIME_MODE" = "resident" ]; then
   if [ "$PREWARM" = "1" ] && [ ! -f "$OUT/prewarm/bench/run_summary.json" ]; then
     PW="$OUT/prewarm"
     mkdir -p "$PW"
-    log "[prewarm] start $(date +%H:%M:%S)（完全同参；不计入任何档位；落 ${PW}）"
-    if run_bench "$PW/bench" "$PW/workload.jsonl" "$PW/bench.log"; then
+    pw_manifest="$MANIFEST"; pw_warmup="$WARMUP"
+    if [ -n "$PREWARM_N" ]; then
+      head -n "$PREWARM_N" "$MANIFEST" > "$PW/manifest_prewarm.jsonl"
+      pw_manifest="$PW/manifest_prewarm.jsonl"; pw_warmup=0
+    fi
+    log "[prewarm] start $(date +%H:%M:%S)（manifest=$pw_manifest warmup=$pw_warmup prewarm_n=${PREWARM_N:-full}；不计入任何档位；落 ${PW}）"
+    if run_bench "$PW/bench" "$PW/workload.jsonl" "$PW/bench.log" "$pw_manifest" "$pw_warmup"; then
       log "[prewarm] ok $(date +%H:%M:%S)"
     else
       log "[sweep] ABORT 预热条失败（见 $PW/bench.log）"

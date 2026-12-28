@@ -360,7 +360,8 @@ def attach_gpu_effutil(root: Path, data: Dict[str, Dict[int, Dict[str, Any]]],
     """给各档位补「压测器窗口 effUtil」：启动 → 首请求 窗口内 Σ(f_i×r_i)/f_max 的均值。
 
     窗口起点 = run.log 该档 start 时刻（与 bench/runtime.json 的 started_at 同日，跨零点回退一天），
-    终点 = bench/runtime.json:started_at（首个请求）。取不到窗口的档位保持 None（显示 —）。
+    终点 = bench/runtime.json:started_at（首个请求）；生图无 runtime.json 时取预热首条
+    started_at_epoch（同口径：预热/生成之前），无预热回退首条成功记录。取不到窗口的档位保持 None（显示 —）。
     """
     if pm_path is None:
         return None
@@ -379,14 +380,33 @@ def attach_gpu_effutil(root: Path, data: Dict[str, Dict[int, Dict[str, Any]]],
                 continue
             seen.add(name)
             hms = starts.get(name)
+            if not hms:
+                continue
             rt = root / name / "bench" / "runtime.json"
-            if not hms or not rt.exists():
+            tb = None
+            if rt.exists():
+                try:
+                    tb = datetime.strptime(json.loads(rt.read_text(encoding="utf-8"))["started_at"],
+                                           "%Y-%m-%dT%H:%M:%S%z")
+                except (ValueError, KeyError, OSError):
+                    tb = None
+            if tb is None:
+                # 生图没有 bench/runtime.json：首请求 = 预热首条 started_at_epoch（与 t2v
+                # runtime.json 同口径：预热/生成之前）；无预热时回退首条成功记录
+                eps = [float(r["started_at_epoch"])
+                       for r in read_jsonl(root / name / "workload.jsonl")
+                       if not r.get("error") and _finite(r.get("started_at_epoch"))]
+                for wp in sorted((root / name / "bench" / "warmup").glob("*.json")):
+                    wr = _read_json_opt(wp) or {}
+                    if _finite(wr.get("started_at_epoch")):
+                        eps.append(float(wr["started_at_epoch"]))
+                if eps:
+                    tb = datetime.fromtimestamp(min(eps)).astimezone()
+            if tb is None:
                 continue
             try:
-                tb = datetime.strptime(json.loads(rt.read_text(encoding="utf-8"))["started_at"],
-                                       "%Y-%m-%dT%H:%M:%S%z")
                 hh, mm, ss = (int(x) for x in hms.split(":"))
-            except (ValueError, KeyError, OSError):
+            except ValueError:
                 continue
             t0 = tb.replace(hour=hh, minute=mm, second=ss)
             if t0 > tb:
@@ -613,7 +633,8 @@ def _md_inline(text: str) -> str:
 
 def caliber_lines(root: Path, data: Dict[str, Dict[int, Dict[str, Any]]],
                   excluded: Sequence[str] = (),
-                  pm_info: Optional[Dict[str, Any]] = None) -> List[str]:
+                  pm_info: Optional[Dict[str, Any]] = None,
+                  task: str = "t2v") -> List[str]:
     """口径说明（含本轮 baseline 是否可作参照、是否排除档位），由数据生成。"""
     reason = "本轮无 baseline_0 单元"
     base = root / "baseline_0"
@@ -631,8 +652,10 @@ def caliber_lines(root: Path, data: Dict[str, Dict[int, Dict[str, Any]]],
         "口径（参考 LLMBenchmark/docs/stress_sweep-四模型增量统计汇总.md）：每个档位先求该档均值；"
         "增量 = 当前档位均值 − 上一档位均值。**档位序列为 0（基线）→ 20 → 40 → 60 → 80，"
         "增量含 0→20**——" + reason + "。",
-        "影响指标取 `workload.jsonl` 成功记录；机器指标取生成窗口（`bench/runtime.json:started_at` → "
-        "`+end_to_end_s`）内 `monitor/metrics.jsonl` 均值（available / compressor 取极值，swap 取窗口内增量）；"
+        "影响指标取 `workload.jsonl` 成功记录；机器指标取生成窗口（"
+        + ("`bench/runtime.json:started_at` → `+end_to_end_s`" if task != "t2i" else
+           "`run_summary` 加载起点 / 首条 `started_at_epoch` → 末条 `ended_at_epoch`")
+        + "）内 `monitor/metrics.jsonl` 均值（available / compressor 取极值，swap 取窗口内增量）；"
         "压测达成取该档 `stressor_status.jsonl` 全部记录均值。缺失字段显示 `—`，不补 0。",
         "基线档没有压测器，压测达成类指标（stressor 达成 CPU% / gpu_duty / 实测带宽）在 0 档与 0→20 显示 `—`。",
     ]
@@ -648,9 +671,19 @@ def caliber_lines(root: Path, data: Dict[str, Dict[int, Dict[str, Any]]],
 
 
 def remark_lines(root: Path, data: Dict[str, Dict[int, Dict[str, Any]]],
-                 excluded: Sequence[str] = ()) -> List[str]:
+                 excluded: Sequence[str] = (), task: str = "t2v") -> List[str]:
     """备注条目：未纳入档位、excess 超阈值档位、GPU duty 口径、带宽实测 vs 名义、swap 增量口径。"""
     L: List[str] = []
+    if task == "t2i":
+        L.append("按口径要求本报告不纳入 `text_encode_s`（量级小，且与 `first_step_s` 的计时分界存在漂移，"
+                 "单独解读易得出错误趋势，详见全量报告）；`first_step_s` 增量含少量计时分界漂移成分。")
+        L.append("生图「启动 → 首请求」窗口终点取预热首条 `started_at_epoch`（与文本/视频线 "
+                 "`runtime.json` 同口径：预热与生成之前），窗口内只有 stressor 负载，effUtil 随 duty "
+                 "单调上升、可跨线对比；旧版曾以首条正式记录为终点、窗口含预热生成致 residency 饱和"
+                 "失去单调性，已修正。")
+        L.append("`effUtil` 是频率加权值（≈ 窗口 residency × 等效频率 / f_max），不是纯 duty 读数："
+                 "本轮 GPU stressor 为 compute 纯算力内核（功耗高），等效频率随 duty 上升而下压，"
+                 "斜率低于 duty；但 residency 随 duty 单调上升，effUtil 仍逐档递增。")
 
     if excluded:
         paged = []
@@ -716,14 +749,17 @@ def build_markdown(root: Path, data: Dict[str, Dict[int, Dict[str, Any]]],
                    excluded: Sequence[str] = (),
                    svg_machine: Optional[Path] = None,
                    pm_info: Optional[Dict[str, Any]] = None,
-                   task: str = "t2v") -> str:
+                   task: str = "t2v",
+                   rows_spec: Optional[Sequence[Tuple[str, str, str, int]]] = None,
+                   model_label: Optional[str] = None) -> str:
     L: List[str] = []
     A = L.append
-    rows_spec = impact_rows(task)
-    A(f"# {_model_label(task)} stress_sweep 增量统计（{_run_id(root)}）\n")
+    rows_spec = tuple(rows_spec) if rows_spec is not None else impact_rows(task)
+    label = model_label or _model_label(task)
+    A(f"# {label} stress_sweep 增量统计（{_run_id(root)}）\n")
     A(f"> 生成时间：{datetime.now().astimezone().strftime('%Y-%m-%d %H:%M:%S')}（Asia/Shanghai）\n")
     A(f"> 数据源：`{root}`\n")
-    for line in caliber_lines(root, data, excluded, pm_info):
+    for line in caliber_lines(root, data, excluded, pm_info, task=task):
         A(f"> {line}\n")
 
     if svg_machine is not None:
@@ -763,7 +799,7 @@ def build_markdown(root: Path, data: Dict[str, Dict[int, Dict[str, Any]]],
         A("")
 
     A("## 备注\n")
-    for line in remark_lines(root, data, excluded):
+    for line in remark_lines(root, data, excluded, task=task):
         A(f"- {line}")
     return "\n".join(L) + "\n"
 
@@ -815,11 +851,13 @@ def build_html(root: Path, data: Dict[str, Dict[int, Dict[str, Any]]],
                excluded: Sequence[str] = (),
                svg_machine: str = "",
                pm_info: Optional[Dict[str, Any]] = None,
-               task: str = "t2v") -> str:
+               task: str = "t2v",
+               rows_spec: Optional[Sequence[Tuple[str, str, str, int]]] = None,
+               model_label: Optional[str] = None) -> str:
     """与 Markdown 同内容的 HTML 版本；增量图内联，单文件自包含。"""
-    rows_spec = impact_rows(task)
+    rows_spec = tuple(rows_spec) if rows_spec is not None else impact_rows(task)
     run_id = _run_id(root)
-    title = f"{_model_label(task)} stress_sweep 增量统计（{run_id}）"
+    title = f"{model_label or _model_label(task)} stress_sweep 增量统计（{run_id}）"
     P: List[str] = []
     A = P.append
 
@@ -827,7 +865,7 @@ def build_html(root: Path, data: Dict[str, Dict[int, Dict[str, Any]]],
     A(f'<div class="callout"><b>生成时间：</b>{datetime.now().astimezone().strftime("%Y-%m-%d %H:%M:%S")}'
       "（Asia/Shanghai）</div>")
     A(f'<div class="callout"><b>数据源：</b><code>{_esc(str(root))}</code></div>')
-    for line in caliber_lines(root, data, excluded, pm_info):
+    for line in caliber_lines(root, data, excluded, pm_info, task=task):
         A(f'<div class="callout">{_md_inline(line)}</div>')
 
     if svg_machine:
@@ -860,7 +898,8 @@ def build_html(root: Path, data: Dict[str, Dict[int, Dict[str, Any]]],
                  numeric_from=1, numeric_to=len(dgroups)))
 
     A("<h2>备注</h2>")
-    A("<ul>" + "".join(f"<li>{_md_inline(x)}</li>" for x in remark_lines(root, data, excluded)) + "</ul>")
+    A("<ul>" + "".join(f"<li>{_md_inline(x)}</li>"
+                       for x in remark_lines(root, data, excluded, task=task)) + "</ul>")
 
     A(f'<div class="footer">数据源：{_esc(str(root))} ｜ 图表为内联 SVG。</div>')
 

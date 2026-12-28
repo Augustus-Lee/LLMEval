@@ -193,6 +193,19 @@ class ExtraChartsTest(unittest.TestCase):
             self.assertIn("四、其它关键指标 vs 档位", html)
             self.assertIn("视频秒/小时", html)
 
+    def test_t2i_component_charts_present_with_marker(self):
+        """生图：组成项 te/first 单独图以〔组成项〕标记展示（2026-12-28 应用户要求加回）。"""
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            out = root / "report.html"
+            build_html(self._units(root, task="t2i"), "t2i", "t2i_20261228_000001", out)
+            html = out.read_text(encoding="utf-8")
+            self.assertIn("〔组成项〕文本编码 text_encode_s vs 档位", html)
+            self.assertIn("〔组成项〕首步耗时 first_step_s vs 档位", html)
+            self.assertIn("text_encode_plus_first_step_s vs 档位", html)
+            # 端到端 1 + 合计 1 + 组成项 2 + 去噪 1 + 单张生成 1 = 6（video N/A 不出）
+            self.assertEqual(html.count('<svg class="chart-svg"'), 6)
+
     def test_prefill_total_is_per_row_sum_not_sum_of_means(self):
         """text_encode_plus_first_step_s 必须逐张相加再取均值，不能用两个均值相加。"""
         with tempfile.TemporaryDirectory() as td:
@@ -530,29 +543,27 @@ class MechanismNotesTest(unittest.TestCase):
             self.assertIn("mixed", html)
             self.assertIn("访存 2048 + 算力 256", html)
             # 机制 / 口径说明
-            for title in ("文本编码在 CPU 上执行：",
-                          "GPU 列口径：", "stressor 口径：", "样本量与指标独立性："):
+            for title in ("GPU 列口径：", "stressor 口径：", "样本量与指标独立性："):
                 self.assertIn(title, html)
             # 用户要求删除的两条结论
             self.assertNotIn("执行顺序与漂移：", html)
             self.assertNotIn("baseline 内存起点最干净：", html)
-            self.assertIn("UMT5 文本编码实际在 CPU 上执行", html)
+            # 2026-12-28 修正：撤回「编码在 CPU 上执行」的错误推断；
+            # 用户要求删除「文本编码执行设备（未直接测量）」整段结论
+            self.assertNotIn("实际在 CPU 上执行", html)
+            self.assertNotIn("文本编码执行设备", html)
             self.assertIn("mixed_open_loop", html)
             self.assertIn("converged 比例仅", html)
             # 结论节新增：跨阶段影响 + 文本编码段落复用 + 两指标敏感度
             self.assertIn("跨阶段影响（Apple Silicon 统一内存）：", html)
-            self.assertIn("带宽竞争不仅影响 GPU 去噪阶段，也可能影响 CPU 执行的文本编码阶段。", html)
-            self.assertIn("对于 Apple Silicon 统一内存架构，CPU 和 GPU 的内存访问竞争具有跨计算阶段的影响。", html)
+            self.assertIn("带宽竞争不仅影响去噪阶段，也影响文本编码与首步阶段", html)
+            self.assertIn("对于 Apple Silicon 统一内存架构，内存访问竞争具有跨计算阶段的影响。", html)
             self.assertIn("两指标敏感度（各资源最高竞争档）：", html)
             # 敏感度说明放在「四、其它关键指标 vs 档位」末尾，不在结论节
             self.assertLess(html.index("四、其它关键指标 vs 档位"),
                             html.index("两指标敏感度（各资源最高竞争档）："))
             self.assertLess(html.index("两指标敏感度（各资源最高竞争档）："),
                             html.index("五、资源监控（均值 + 峰值）"))
-            # 「文本编码在 CPU 上执行」只保留结论一份
-            self.assertEqual(html.count("文本编码在 CPU 上执行："), 1)
-            self.assertLess(html.index("六、结论与注意事项"),
-                            html.index("文本编码在 CPU 上执行："))
             self.assertLess(html.index("六、结论与注意事项"),
                             html.index("跨阶段影响（Apple Silicon 统一内存）："))
 
@@ -608,8 +619,9 @@ class MechanismNotesTest(unittest.TestCase):
             self.assertIn("最敏感的是 <code>text_encode_plus_first_step_s</code>", html)
             # 带宽档走跨阶段口径
             self.assertIn("与 stressor 争用同一内存通道", html)
-            # CPU / GPU 档走预填充跨 CPU+GPU 两阶段口径
-            self.assertIn("受资源争用与内存换页共同影响", html)
+            # CPU / GPU 档走预填充两阶段口径；旧「内存换页共同影响」结论已删除
+            self.assertIn("受资源争用影响", html)
+            self.assertNotIn("内存换页共同影响", html)
             # 关键：组成项 text_encode_s 增幅更大，但不得抢走「最敏感」结论
             self.assertNotIn("最敏感的是 <code>text_encode_s</code>", html)
 
@@ -921,7 +933,9 @@ class T2iReportTest(unittest.TestCase):
             self.assertIn("瓶颈排序（按最高档去噪步 p50 相对 baseline）：", html)
             self.assertIn("带宽（80% 档步耗时 +50%） &gt; GPU（80% 档步耗时 +25%） &gt; CPU（80% 档步耗时 +8%）", html)
             self.assertIn("瓶颈在统一内存带宽而非算力", html)
-            self.assertIn("应视为上界", html)
+            # 旧「换页 I/O 同走内存通道，带宽档劣化应视为上界」结论已删除
+            self.assertNotIn("应视为上界", html)
+            self.assertNotIn("换页 I/O 同走内存通道", html)
             self.assertLess(html.index("六、结论与注意事项"), html.index("瓶颈排序"))
             # t2v 无此结论
             out2 = root / "report_t2v.html"

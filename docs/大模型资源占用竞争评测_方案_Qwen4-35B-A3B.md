@@ -1,0 +1,129 @@
+# 大模型资源占用竞争评测方案 — Qwen4-35B-A3B（Splash / MLX 4bit / n-gram 表驻留）
+
+> 版本：v1.0（2026-12-28，Asia/Shanghai）
+> 目标机：`macmini-m5-jiuwen`（192.168.3.5，jiuwen，M5 Pro / 20 核 GPU / 64GB / macOS 27.2）
+> **工作目录：`~/LLMEval`**（2026-12-28 用户确认，评测统一在 LLMEval 项目下；产物目录 `~/LLMEval/results/Qwen4-35B-A3B/`，powermetrics 输出 `~/LLMEval/results/Qwen4-35B-A3B/powermetrics_qwen4.txt`）。venv 仍用 `~/AA/.venv-314/bin/python`，带宽校准曲线绝对路径只读引用 `~/AA/results/bandwidth_calibration_clean.json`（不复制）。
+> 口径基线：与 Qwen3.6-35B-A3B 轮次一致的 **13 档固定 15 题同题配对 sweep**（`tools/stress_sweep_35b_a3b.sh`）。
+> 用户已确认的两项决策：**① 4bit 权重（MLX 格式，Splash 原生路径）；② n-gram 表驻留内存（`--ple-memory off`）**。
+
+## 1. 模型与权重资产
+
+Qwen4-35B-A3B（2026-12-04 开源，Apache-2.0）：35B 主参数 / 3B 激活的稀疏 MoE（256 路由专家选 8+1 共享），
+外加 **20B n-gram 查找表（PLE）** 与 **2B MTP 多头预测权重**；混合注意力（40 层中仅 10 层有增长型 KV，
+其余为 Gated DeltaNet 固定状态）；原生 1M 上下文、多模态输入。
+
+| 资产 | 仓库（ModelScope，与 HF 同名镜像） | revision | 大小 | 本地路径（jiuwen） |
+|---|---|---|---:|---|
+| 主模型 MLX 4bit | `mlx-community/Qwen4-35B-A3B-4bit` | master @ `40ce256a` | 29.97 GiB / 20 文件 | `~/Models/splash/Qwen4-35B-A3B-4bit/` |
+| DFlash2 草稿 | `RadixArk/Qwen4-35B-A3B-Dflash2` | master @ `a8af1e1f` | 0.74 GiB / 6 文件 | `~/Models/splash/Qwen4-35B-A3B-DFlash2/` |
+
+- 下载脚本：`tools/download_qwen4_35b_a3b_mlx4.sh`（ModelScope resolve 直链 + `curl -C -` 续传 + 逐文件 sha256 内联清单，2026-12-28 查询固定）。
+- 下载日志：`~/Models/splash/qwen4_download.log`；校验结果：各权重目录内 `sha256_results.tsv`（26 行全 OK 才算完成）；`manifest.json` 记录 repo/revision/来源。
+- 量化细节（社区口径）：MLX 4-bit affine，routers 与 vision tower 保持 BF16；n-gram 表在该仓库内为 IQ4_NL 级精度（约 11.5 GB）。
+- **与旧 35B 轮的量化差异**：旧轮为 GGUF UD-Q4_K_M（22.13 GB）；本轮为 MLX 4bit + 独立 PLE 表。**跨模型准确率对比必须注明量化与架构差异；13 档同题配对结论仅在模型内部有效。**
+
+## 2. 推理服务口径（Splash ≥ 1.9.0）
+
+- Splash 1.9.0（2026-12-20）官方支持 Qwen4-35B-A3B：定制 Metal kernel + DFlash2 块扩散投机解码；要求 M3+ / macOS 26.4+ / ≥36GB 统一内存，jiuwen 满足。
+- 升级：`brew upgrade incoai/tap/splash`（2026-12-28 用户批准，1.5.0 → 1.9.x；升级后 `splash --version` 留档）。
+- 端口：**18083**（18080=27B、18081=旧 35B、18082 历史占用、18091=Gemma、8081=他人 mlx_lm.server，均避开）。
+- 注册名：`Qwen/Qwen4-35B-A3B`（bench `--api-model` 必须一致，否则按模型名路由 404）。
+
+启动命令（R2，启动前必须通过 AGENTS §6.6 资源门禁）：
+
+```bash
+MD=$HOME/LLMEval/results/Qwen4-35B-A3B; TS=$(date +%Y%m%d_%H%M%S)
+nohup /opt/homebrew/bin/splash serve \
+  --model "Qwen/Qwen4-35B-A3B" \
+  --model-dir $HOME/Models/splash/Qwen4-35B-A3B-4bit \
+  --draft-model $HOME/Models/splash/Qwen4-35B-A3B-DFlash2 \
+  --language-only --offline --host 127.0.0.1 --port 18083 \
+  --max-context 32K --max-memory 40G --ple-memory off \
+  --kv-format int8 --state-format bf16 \
+  --verify-rows all --queue-size 4 --request-timeout 30m --idle-release 10m \
+  > $MD/results/splash_serve_$TS.log 2>&1 < /dev/null & echo $! > $MD/results/splash_serve.pid
+```
+
+关键参数说明：
+
+| 参数 | 取值 | 理由 |
+|---|---|---|
+| `--ple-memory off` | **整表驻留 RAM** | 用户决策②。off = 全表加载（约 11.5 GB）；默认 auto 会在内存不足时流式读 SSD，与 bandwidth/memory 竞争档产生换页混杂，**禁止混用两种模式的数据** |
+| `--max-memory 40G` | 与旧 35B 轮一致 | 权重 ~20.5 GB + PLE 表 ~11.5 GB ≈ 32 GB 常驻，加 KV/激活在 40G 预算内；冒烟时核实 |
+| `--max-context 32K` | 与旧轮一致 | 混合注意力 KV ≈ 0.02 MB/token，32K 仅 ~0.64 GB；不开 YaRN（>256K 才触发，会改变各长度答案） |
+| `--kv-format int8 --state-format bf16` | 与旧轮一致 | DeltaNet 状态走 bf16，KV 走 int8 |
+| `--language-only` | 纯文本 | 固定 15 题为文本；跳过 vision 加载省内存 |
+| `--offline --model-dir --draft-model` | 本地目录 | 不依赖 HF Hub（jiuwen HF 直连不稳）；权重已由 ModelScope 下载并校验 |
+| `--verify-rows all` | 与旧轮一致 | 投机解码全量校验，输出分布不变 |
+| thinking 预算 | 冒烟时显式固定并留档 | Qwen4 为 reasoning 模型；建议显式 `--thinking-token-budget 16384`（社区常用值）并写入报告；bench 侧维持 `--max-output-tokens 10000`，若截断率高再议 |
+
+就绪判据：`curl http://127.0.0.1:18083/ready` 返回 `{"status":"ready"}`；日志确认 PLE 表全量加载（无 SSD streaming 字样）与 DFlash2 草稿挂载。停服务只用 `splash_serve.pid` 精确 PID。
+
+## 3. 评测口径（与旧轮对齐）
+
+- **13 档**：baseline 0 + cpu 20/40/60/80（整机 used% 闭环，reserve 2 核）+ gpu 20/40/60/80（混合内核 duty%）+ bandwidth 20/40/60/80（理论 307 GB/s 百分比，校准曲线反推 worker）。memory 额外 GiB 单档默认不跑，需要时追加。
+- **固定 15 题**：`~/LLMEval/results/stress_shards_fixed15/shard_01.jsonl`（只读共享输入），`--query-source manifest` 还原 prompt；6 数据集判分方式不变。
+- bench：并发 1、stream、`--max-output-tokens 10000`、请求级唯一 `cache_salt`（`--cache-salt-prefix <run_id>`）防跨档 prefix cache 命中。
+- 校准曲线：`CALIBRATION_FILE` 只读引用 `~/AA/results/bandwidth_calibration_clean.json`（机器级共享资产，勿复制覆盖）。
+- powermetrics：由用户手动启动并 `-o` 指向 `$MD/powermetrics_qwen4.txt`，AI 不代启、不停止。
+- 每档流程：起 stressor → 起 monitor + bench → bench 完成 → 停 stressor/monitor；stressor 参数与旧轮完全一致保可比性。
+
+## 4. 需要的代码改动（执行前完成并验证）
+
+1. `tools/collect_local_882.py` `ENGINE_PRESETS` 新增：
+
+```python
+"splash-qwen4": {
+    "target_model": "Qwen4-35B-A3B",
+    "api_model": "Qwen/Qwen4-35B-A3B",
+    "host": "127.0.0.1",
+    "port": 18083,
+},
+```
+
+2. 新建 `tools/stress_sweep_qwen4.sh`：以 `stress_sweep_35b_a3b.sh` 为基线，仅改 `MODEL_NAME=Qwen4-35B-A3B`、`ENGINE=splash-qwen4`、`API_MODEL=Qwen/Qwen4-35B-A3B`、`PORT=18083`、`PM_FILE` 与注释中的 serve 命令（§2）；13 档 stressor 参数不动。
+3. `tests/test_bench_accuracy_concurrency.py` 补 `splash-qwen4` 预设解析用例。
+4. 验证：`python -m compileall -q tools evaluation generators common tests` + `python -m unittest discover -s tests -v`；`--engine splash-qwen4 --dry-run` 核对端口/注册名/15 题清单。
+5. 报告沿用 `tools/write_sweep_report.py`；新增记录字段：splash 版本、PLE 模式（resident）、DFlash2 接受率（若日志可得）、thinking 预算。
+
+## 5. 冒烟与正式 sweep 前置
+
+**冒烟（门禁通过后）**：单题（shard_01 第 1 题）跑通 ready → 请求 → 判分；记录冷加载时长、常驻内存（预期 ~32–36 GB）、swap 增量、decode tok/s 与 DFlash2 接受率；确认 PLE 驻留日志。
+
+**正式 sweep 门禁（AGENTS §6.6，强制）**：
+
+| 项 | 本任务口径 |
+|---|---|
+| 他人任务 | **当前 8081 有他人 `mlx_lm.server`（Qwen3.8-27B-4bit，0.0.0.0）在跑**；正式 sweep 前须由用户决定停用或等待，AI 不动他人进程 |
+| 内存 | 服务常驻 ~32–36 GB → 启动前 available ≥ 40 GB；memory 档追加时另核 |
+| swap | used 稳定不增长；逼近红线即停 |
+| 磁盘 | 权重已占 ~31 GiB；产物目录余量 ≥ 50 GB |
+| 端口 | 18083 空闲 |
+| CPU | idle ≥ 70%，load 明显低于核数 |
+
+门禁结论（主机/时间/load/idle/available/swap/磁盘/占用进程/判定）写入 `$MD/results/` 留档；体检到启动间隔 >10 分钟须重跑。
+
+## 6. 风险与注意事项
+
+1. **PLE 驻留 vs 流式是两种口径**：`--ple-memory off`（本方案）与 auto/2G 流式的数据不可混比；流式模式下 bandwidth/memory 档会引入 SSD 换页混杂（参考生图线换页翻腾结论）。
+2. **DFlash2 接受率随 prompt 类型波动**（社区实测 11%–51%，decode 40–93 tok/s）：固定 15 题同题配对可消掉题目间差异，但跨模型速度对比须注明接受率影响。
+3. **量化与架构差异**：本轮 MLX 4bit + PLE 表 vs 旧轮 GGUF Q4_K_M，准确率绝对值跨模型比较仅供参考；同模型 13 档配对结论有效。
+4. **reasoning 截断**：`--max-output-tokens 10000` 下 thinking 过长会截断答案；冒烟统计截断率，必要时固定 thinking 预算后重跑 baseline。
+5. 权重目录、固定清单、校准曲线均为只读共享资产；历史结果不混写；缺失字段保持 null/-1。
+6. 下载供应链：ModelScope 镜像 sha256 与 HF 一致性本次以 ModelScope API 清单为准（内联固定）；如需与 HF 逐文件核对，另做只读抽查。
+
+## 7. 执行进展（2026-12-28）
+
+- [x] jiuwen 只读体检：macOS 27.2 / 磁盘可用 210 GiB / swap used 3.7 GB / load 1.7；发现他人 mlx_lm.server(8081)。
+- [x] 选型确认（用户）：MLX 4bit + DFlash2，PLE 驻留，Splash 框架；批准 brew 升级。
+- [x] ModelScope 文件清单 + revision + 全量 sha256 获取；下载脚本 `tools/download_qwen4_35b_a3b_mlx4.sh` 写好并同步远端 `~/AA/tools/`。
+- [x] 首版下载（PID 13033）发现 CDN 连接挂起（单路 curl 无低速熔断不重试）；已停止并修复脚本：**3 路并行 + 60s 低于 10KB/s 熔断重试（最多 8 次）+ 断点续传**。
+- [ ] 权重下载进行中（修复版远端 PID 13420，nohup 脱离会话，3 路 curl 均活跃，日志 `~/Models/splash/qwen4_download.log`）；16:15 复核已下 ~5.1 GiB / 7 文件 sha256 OK，合计速率 ~2–3 MB/s；完成后核对 26 行 sha256 全 OK。
+- [x] **splash 升级完成（16:55–17:03）**：tap 已更新到 **1.9.2**；bottle 托管 GitHub releases（jiuwen 直连不可达）。实测 10 个 GitHub 镜像仅 `gh-proxy.com` 间歇可用（ghproxy.cn 为待售停放域名、其余超时/404），故用 `tools/install_splash_192_jiuwen.sh`：6 小时预算内断点续传循环直到 bottle sha256 命中（`56b38aa3…` OK）→ 自动 `HOMEBREW_NO_AUTO_UPDATE=1 brew upgrade`，**1.5.0 → 1.9.2 成功**（317.2MB）；`splash --version` = Splash 1.9.2，serve 关键参数（`--ple-memory / --draft-model / --model-dir / --offline / --kv-format / --thinking-token-budget`）验证齐全；日志 `~/Models/splash/splash_install.log`。
+- [x] §4 代码改动完成并验证：`splash-qwen4` 预设（collect_local_882.py）、`tools/stress_sweep_qwen4.sh`（mlx/4bit 口径）、预设测试用例；本地 compileall + unittest 通过；远端 dry-run 通过（18083 注册名解析 ✓、manifest 15 题 ✓）。改动已同步远端 `~/AA`（同步前核对远端文件与本地提交基线一致）。
+- ⚠️ 14:4x 曾出现 jiuwen SSH 异常（TCP 通但 sshd 无 banner），15:08 自行恢复；期间下载进程未受影响。
+- [x] 20:19 用户授权停止他人闲置 `mlx_lm.server`（PID 8289，8081 已释放）；powermetrics 由用户手动启动。
+- [x] 20:2x **路径迁移 ~/AA → ~/LLMEval**（用户确认评测统一在 LLMEval 项目下）：sweep 脚本 MD/SHARD_DIR 改 ~/LLMEval，校准曲线绝对路径只读引用 ~/AA；预设与脚本同步 `~/LLMEval/tools/`（同步前核对基线一致）。早前同步到 ~/AA/tools 的同名文件为历史副本，以 ~/LLMEval 为准。
+- [x] 20:3x 产物目录按用户指定定为 **`~/LLMEval/results/Qwen4-35B-A3B/`**（powermetrics 输出 `powermetrics_qwen4.txt` 在此目录下）；sweep 脚本 `MD` 与文档同步更新。
+- [ ] 冒烟（待门禁 + 8081 他人服务处置决定）。
+- [ ] 正式 13 档 sweep + 报告。

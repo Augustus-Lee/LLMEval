@@ -60,6 +60,12 @@ ENGINE_PRESETS: Dict[str, Dict[str, Any]] = {
         "host": "127.0.0.1",
         "port": 18081,
     },
+    "splash-qwen4": {
+        "target_model": "Qwen4-35B-A3B",
+        "api_model": "Qwen/Qwen4-35B-A3B",
+        "host": "127.0.0.1",
+        "port": 18083,
+    },
     "mlxvlm-gemma": {
         "target_model": "Gemma-4-26B-A4B",
         "api_model": "/Users/jiuwen/Models/gemma-4-26b-a4b-it-4bit",

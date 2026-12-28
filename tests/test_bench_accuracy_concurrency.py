@@ -211,6 +211,15 @@ class TestParserDefaults(unittest.TestCase):
         self.assertIsNone(args.prefill_flops_per_token)
         self.assertIsNone(args.decode_bytes_per_token)
 
+    def test_splash_qwen4_preset(self):
+        from tools.collect_local_882 import ENGINE_PRESETS
+        args = build_parser().parse_args(["--engine", "splash-qwen4"])
+        self.assertEqual(args.engine, "splash-qwen4")
+        preset = ENGINE_PRESETS["splash-qwen4"]
+        self.assertEqual(preset["port"], 18083)
+        self.assertEqual(preset["api_model"], "Qwen/Qwen4-35B-A3B")
+        self.assertEqual(preset["target_model"], "Qwen4-35B-A3B")
+
     def test_cache_salt_prefix_is_off_by_default(self):
         args = build_parser().parse_args(["--engine", "splash-qwen38"])
         self.assertIsNone(args.cache_salt_prefix)

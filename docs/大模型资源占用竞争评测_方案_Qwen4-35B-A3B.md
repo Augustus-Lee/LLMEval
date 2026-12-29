@@ -95,7 +95,7 @@ nohup /opt/homebrew/bin/splash serve \
 | 项 | 本任务口径 |
 |---|---|
 | 他人任务 | **当前 8081 有他人 `mlx_lm.server`（Qwen3.8-27B-4bit，0.0.0.0）在跑**；正式 sweep 前须由用户决定停用或等待，AI 不动他人进程 |
-| 内存 | 服务常驻 ~32–36 GB → 启动前 available ≥ 40 GB；memory 档追加时另核 |
+| 内存 | 服务常驻 ~32–36 GB → 启动前 available（free+inactive+speculative+purgeable）≥ 36 GB；memory 档追加时另核 |
 | swap | used 稳定不增长；逼近红线即停 |
 | 磁盘 | 权重已占 ~31 GiB；产物目录余量 ≥ 50 GB |
 | 端口 | 18083 空闲 |
@@ -118,12 +118,16 @@ nohup /opt/homebrew/bin/splash serve \
 - [x] 选型确认（用户）：MLX 4bit + DFlash2，PLE 驻留，Splash 框架；批准 brew 升级。
 - [x] ModelScope 文件清单 + revision + 全量 sha256 获取；下载脚本 `tools/download_qwen4_35b_a3b_mlx4.sh` 写好并同步远端 `~/AA/tools/`。
 - [x] 首版下载（PID 13033）发现 CDN 连接挂起（单路 curl 无低速熔断不重试）；已停止并修复脚本：**3 路并行 + 60s 低于 10KB/s 熔断重试（最多 8 次）+ 断点续传**。
-- [ ] 权重下载进行中（修复版远端 PID 13420，nohup 脱离会话，3 路 curl 均活跃，日志 `~/Models/splash/qwen4_download.log`）；16:15 复核已下 ~5.1 GiB / 7 文件 sha256 OK，合计速率 ~2–3 MB/s；完成后核对 26 行 sha256 全 OK。
+- [x] **权重下载完成（20:50，total_fail=0）**：主模型 20/20 + 草稿 6/6 sha256 全 OK（30G + 768M），无 `.part` 残留；日志 `~/Models/splash/qwen4_download.log`，校验明细在各权重目录 `sha256_results.tsv`。期间修复两处脚本问题：CDN 挂起需低速熔断（首版单路无熔断）、传输中断应保留前缀续传而非删 part 重下。
 - [x] **splash 升级完成（16:55–17:03）**：tap 已更新到 **1.9.2**；bottle 托管 GitHub releases（jiuwen 直连不可达）。实测 10 个 GitHub 镜像仅 `gh-proxy.com` 间歇可用（ghproxy.cn 为待售停放域名、其余超时/404），故用 `tools/install_splash_192_jiuwen.sh`：6 小时预算内断点续传循环直到 bottle sha256 命中（`56b38aa3…` OK）→ 自动 `HOMEBREW_NO_AUTO_UPDATE=1 brew upgrade`，**1.5.0 → 1.9.2 成功**（317.2MB）；`splash --version` = Splash 1.9.2，serve 关键参数（`--ple-memory / --draft-model / --model-dir / --offline / --kv-format / --thinking-token-budget`）验证齐全；日志 `~/Models/splash/splash_install.log`。
 - [x] §4 代码改动完成并验证：`splash-qwen4` 预设（collect_local_882.py）、`tools/stress_sweep_qwen4.sh`（mlx/4bit 口径）、预设测试用例；本地 compileall + unittest 通过；远端 dry-run 通过（18083 注册名解析 ✓、manifest 15 题 ✓）。改动已同步远端 `~/AA`（同步前核对远端文件与本地提交基线一致）。
 - ⚠️ 14:4x 曾出现 jiuwen SSH 异常（TCP 通但 sshd 无 banner），15:08 自行恢复；期间下载进程未受影响。
 - [x] 20:19 用户授权停止他人闲置 `mlx_lm.server`（PID 8289，8081 已释放）；powermetrics 由用户手动启动。
 - [x] 20:2x **路径迁移 ~/AA → ~/LLMEval**（用户确认评测统一在 LLMEval 项目下）：sweep 脚本 MD/SHARD_DIR 改 ~/LLMEval，校准曲线绝对路径只读引用 ~/AA；预设与脚本同步 `~/LLMEval/tools/`（同步前核对基线一致）。早前同步到 ~/AA/tools 的同名文件为历史副本，以 ~/LLMEval 为准。
 - [x] 20:3x 产物目录按用户指定定为 **`~/LLMEval/results/Qwen4-35B-A3B/`**（powermetrics 输出 `powermetrics_qwen4.txt` 在此目录下）；sweep 脚本 `MD` 与文档同步更新。
+- [x] 20:47 用户已手动启动 powermetrics（`--samplers cpu_power,gpu_power,ane_power,thermal -i 2000 -b 1`，采样超集，文件正常滚动）；停掉 8289 后 swap used 从 3.7GB 降至 ~16MB，available ~49GB。
+- [x] 20:50 **定时任务已挂**：`tools/run_qwen4_sweep_scheduled.sh`（远端 PID 20303，nohup），22:00 触发；到点先体检（权重 26 文件 sha256 全 OK 无 .part / powermetrics 120s 内新鲜 / §6.6 门禁：idle≥70%、load<核数×0.5、available≥36GB、swap 30s 增量≤512MB、磁盘≥50GB、无其他评测进程、18083 空闲或本模型 splash 已就绪），**通过才起 splash（含 `--thinking-token-budget 16384`）并跑 sweep，不通过留档退出**；sweep 结束只停自己拉起的 splash。体检留档 `results/preflight_<TS>.log`。
+- ❌ 12-28 22:00 首次定时**未跑成**：体检全过（idle 86.5% / avail 50.2GB / 权重 26/26），但启动器 line 72 `SWAP2: unbound variable` 崩溃——`$SWAP2（前=…` 全角括号被 bash 并入变量名（set -u）。sweep 未启动，无产物。
+- [x] 12-29 09:13 修复（3 处变量加花括号/改半角，全脚本扫描无同类隐患）并重挂：**今晚 12-29 22:00，PID 21050**，日志 `results/Qwen4-35B-A3B/scheduled_launcher_1229.log`；powermetrics 仍在滚动（190MB+），机器空闲。
 - [ ] 冒烟（待门禁 + 8081 他人服务处置决定）。
 - [ ] 正式 13 档 sweep + 报告。

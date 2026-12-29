@@ -132,5 +132,13 @@ nohup /opt/homebrew/bin/splash serve \
 - ❌ 12-29 14:31 首次冒烟被 swap 熔断中止（+12.3GB）：available 纸面 34.7GB 但真实 free 仅 16GB，暂停的 colima-wb VM（8GiB）等脏页占压；splash 自身内存保护也拒绝加载。用户批准门槛 36→32GB 并授权 `colima stop wb`。
 - [x] 12-29 14:46 **冒烟通过**：colima 停机后 free 29.6GB，splash（PID 53190）~30s 就绪（权重热缓存 3.82s 加载）；wired 39GB ≈ 系统 8.5 + 全权重 30GB，**与 PLE 全表驻留口径一致**；experts 17.3GB 驻留、投机解码启用（verify 8 rows，Qwen4 内置 MTP）。单题 bench（gpqa#1，正式口径参数）：**acc 100%、TTFT 0.104s、prefill 2042 tok/s、decode 205 tok/s**、923 输出（610 reasoning，无截断）、cache_hit 0（salt 生效）、推理期间 swap 稳定无翻腾。产物 `results/Qwen4-35B-A3B/results/smoke_bench/`。冒烟后已停 splash 释放内存。
 - [x] 12-29 14:5x 启动器重挂（**PID 51633**，32GB 门槛版），今晚 22:00 触发；日志 `scheduled_launcher_1229.log`。**注意：22:00 前须保持 powermetrics 滚动、colima-wb 勿重启、available≥32GB，否则门禁留档退出。**
-- [ ] 冒烟（待门禁 + 8081 他人服务处置决定）。
-- [ ] 正式 13 档 sweep + 报告。
+- [x] 12-29 18:4x–18:5x 用户取消 22:00 定时（PID 51633 已 kill）；两次授权停 colima-wb 释放内存；18:5x 授权停另一闲置 `mlx_lm.server`（PID 21028，Qwen3.5-9B-4bit，9999）。compressor 26GB 死页自然回收后 free 52.1GB / available ~53GB。
+- ❌ 12-29 18:59 即时启动第一次门禁误判失败：`grep -c 'FAIL$'` 无匹配时输出 0 但退出码 1，`|| echo 0` 又追加一个 0，`bad="0\n0"≠"0"` 被判失败（实际各项全达标）。修复为 `|| true`（提交 `1c615b5`，推送并远端拉取）。
+- [x] 12-29 19:02 **即时重挂门禁全过**（idle 93.6% / load 1.20 / avail 53.4GB / swap 30s 零增长 / 磁盘 97GB / 权重 26/26；留档 `preflight_20261229_190231.log`）；splash（PID 84331）20s 就绪。
+- [x] 12-29 19:03–19:18 **正式 13 档 sweep 完成**：`results/Qwen4-35B-A3B/results/stress_sweep_20261229_190311/`，13 档均 15/15 题、bench_rc=0，总耗时 15 分钟；启动器自动停本任务 splash 后退出码 0；全程 swap 稳定（~1.2GB 无增长）。
+- [x] 12-29 21:14 **报告已生成**：`write_sweep_report.py --weight-format mlx --quantization 4bit` → 同目录 `report.html` + `metrics_summary.json`（195 条），已回传本地 `results/Qwen4-35B-A3B/`。关键结论（同题配对，acc 全档 93.3% 一致，错题恒为 mmlupro 同一题）：
+  - **cpu 档几乎无影响**：cpu 80 时 decode 255→250 tok/s（-2.2%），e2e +2.3%；
+  - **gpu 档中等**：gpu 80 decode -43.2%（145 tok/s），e2e +74.7%；
+  - **bandwidth 档最敏感**：bandwidth 80 decode -60.7%（100 tok/s），e2e +151.6%，TTFT 0.074→0.149s；
+  - baseline：TTFT 0.074s / prefill 2647 tok/s / decode 255 tok/s / e2e 均值 3.01s。
+  - 与 MoE 小激活 + 大权重驻留的带宽瓶颈预期一致；准确率对三类竞争均不敏感（温度 0 同题配对）。

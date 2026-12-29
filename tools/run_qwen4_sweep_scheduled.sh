@@ -36,8 +36,9 @@ FAIL=0
 # ---------- 2) 权重完整性 ----------
 for d in "$MODEL_DIR:20" "$DRAFT_DIR:6"; do
   dir="${d%%:*}"; want="${d##*:}"
-  ok=$(grep -c 'OK$' "$dir/sha256_results.tsv" 2>/dev/null || echo 0)
-  bad=$(grep -c 'FAIL$' "$dir/sha256_results.tsv" 2>/dev/null || echo 0)
+  # grep -c 无匹配时输出 0 但退出码 1，不能接 `|| echo 0`（会追加第二个 0 污染比较）
+  ok=$(grep -c 'OK$' "$dir/sha256_results.tsv" 2>/dev/null || true)
+  bad=$(grep -c 'FAIL$' "$dir/sha256_results.tsv" 2>/dev/null || true)
   parts=$(ls "$dir"/*.part 2>/dev/null | wc -l | tr -d ' ')
   log "weights $(basename "$dir"): ok=$ok/$want fail=$bad parts=$parts"
   { [ "$ok" = "$want" ] && [ "$bad" = "0" ] && [ "$parts" = "0" ]; } || FAIL=1

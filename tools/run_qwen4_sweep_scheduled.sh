@@ -64,7 +64,7 @@ log "gate: cpu_idle=${IDLE}% load=$LOAD cores=$CORES avail=${AVAIL_GB}GB swap_us
 
 awk -v v="$IDLE" 'BEGIN{exit !(v>=70)}' || { log "gate FAIL: cpu idle < 70%"; FAIL=1; }
 awk -v v="$LOAD" -v c="$CORES" 'BEGIN{exit !(v < c*0.5)}' || { log "gate FAIL: load >= cores*0.5"; FAIL=1; }
-awk -v v="$AVAIL_GB" 'BEGIN{exit !(v>=36)}' || { log "gate FAIL: available < 36GB（服务常驻需求上限）"; FAIL=1; }
+awk -v v="$AVAIL_GB" 'BEGIN{exit !(v>=32)}' || { log "gate FAIL: available < 32GB (服务常驻需求下限, 2026-12-29 用户批准由 36 下调)"; FAIL=1; }
 awk -v v="$DISK_GB" 'BEGIN{exit !(v>=50)}' || { log "gate FAIL: disk < 50GB"; FAIL=1; }
 
 sleep 30

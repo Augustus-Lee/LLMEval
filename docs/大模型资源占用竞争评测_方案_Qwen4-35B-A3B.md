@@ -95,7 +95,7 @@ nohup /opt/homebrew/bin/splash serve \
 | 项 | 本任务口径 |
 |---|---|
 | 他人任务 | **当前 8081 有他人 `mlx_lm.server`（Qwen3.8-27B-4bit，0.0.0.0）在跑**；正式 sweep 前须由用户决定停用或等待，AI 不动他人进程 |
-| 内存 | 服务常驻 ~32–36 GB → 启动前 available（free+inactive+speculative+purgeable）≥ 36 GB；memory 档追加时另核 |
+| 内存 | 服务常驻 ~32–35 GB → 启动前 available（free+inactive+speculative+purgeable）≥ **32 GB**（2026-12-29 用户批准由 36 下调；加载期 swap 增长 >2GB 即中止）；memory 档追加时另核 |
 | swap | used 稳定不增长；逼近红线即停 |
 | 磁盘 | 权重已占 ~31 GiB；产物目录余量 ≥ 50 GB |
 | 端口 | 18083 空闲 |
@@ -128,6 +128,9 @@ nohup /opt/homebrew/bin/splash serve \
 - [x] 20:47 用户已手动启动 powermetrics（`--samplers cpu_power,gpu_power,ane_power,thermal -i 2000 -b 1`，采样超集，文件正常滚动）；停掉 8289 后 swap used 从 3.7GB 降至 ~16MB，available ~49GB。
 - [x] 20:50 **定时任务已挂**：`tools/run_qwen4_sweep_scheduled.sh`（远端 PID 20303，nohup），22:00 触发；到点先体检（权重 26 文件 sha256 全 OK 无 .part / powermetrics 120s 内新鲜 / §6.6 门禁：idle≥70%、load<核数×0.5、available≥36GB、swap 30s 增量≤512MB、磁盘≥50GB、无其他评测进程、18083 空闲或本模型 splash 已就绪），**通过才起 splash（含 `--thinking-token-budget 16384`）并跑 sweep，不通过留档退出**；sweep 结束只停自己拉起的 splash。体检留档 `results/preflight_<TS>.log`。
 - ❌ 12-28 22:00 首次定时**未跑成**：体检全过（idle 86.5% / avail 50.2GB / 权重 26/26），但启动器 line 72 `SWAP2: unbound variable` 崩溃——`$SWAP2（前=…` 全角括号被 bash 并入变量名（set -u）。sweep 未启动，无产物。
-- [x] 12-29 09:13 修复（3 处变量加花括号/改半角，全脚本扫描无同类隐患）并重挂：**今晚 12-29 22:00，PID 21050**，日志 `results/Qwen4-35B-A3B/scheduled_launcher_1229.log`；powermetrics 仍在滚动（190MB+），机器空闲。
+- [x] 12-29 09:13 修复（3 处变量加花括号/改半角，全脚本扫描无同类隐患）并重挂 22:00；powermetrics 仍在滚动，机器空闲。
+- ❌ 12-29 14:31 首次冒烟被 swap 熔断中止（+12.3GB）：available 纸面 34.7GB 但真实 free 仅 16GB，暂停的 colima-wb VM（8GiB）等脏页占压；splash 自身内存保护也拒绝加载。用户批准门槛 36→32GB 并授权 `colima stop wb`。
+- [x] 12-29 14:46 **冒烟通过**：colima 停机后 free 29.6GB，splash（PID 53190）~30s 就绪（权重热缓存 3.82s 加载）；wired 39GB ≈ 系统 8.5 + 全权重 30GB，**与 PLE 全表驻留口径一致**；experts 17.3GB 驻留、投机解码启用（verify 8 rows，Qwen4 内置 MTP）。单题 bench（gpqa#1，正式口径参数）：**acc 100%、TTFT 0.104s、prefill 2042 tok/s、decode 205 tok/s**、923 输出（610 reasoning，无截断）、cache_hit 0（salt 生效）、推理期间 swap 稳定无翻腾。产物 `results/Qwen4-35B-A3B/results/smoke_bench/`。冒烟后已停 splash 释放内存。
+- [x] 12-29 14:5x 启动器重挂（**PID 51633**，32GB 门槛版），今晚 22:00 触发；日志 `scheduled_launcher_1229.log`。**注意：22:00 前须保持 powermetrics 滚动、colima-wb 勿重启、available≥32GB，否则门禁留档退出。**
 - [ ] 冒烟（待门禁 + 8081 他人服务处置决定）。
 - [ ] 正式 13 档 sweep + 报告。

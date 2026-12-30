@@ -33,7 +33,9 @@
 #
 # 档位口径（共 13 档）：
 #   baseline（tier 0，固定 15 题）：不启动任何 stressor，记录无资源竞争时的正常表现，作为对照基线。
-#   cpu/bandwidth 用「整机百分比」档；gpu 用「混合内核（带宽+算力）duty%」档：20 40 60 80
+#   cpu/bandwidth 用「整机百分比」档；gpu 用 duty% 档：20 40 60 80
+#   注意：2026-12-24（2166ebe）起 --gpu-mode 默认 compute（纯算力 FFN），本轮即此口径；
+#   旧轮文本模型为 mixed（访存+算力），跨轮对比 gpu 档须显式 --gpu-mode mixed 补跑。
 #   memory 用「额外分配 GiB」固定单档（本脚本默认不跑，需要时在末尾追加 run_dim memory 5）
 set -u
 

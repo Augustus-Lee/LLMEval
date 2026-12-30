@@ -111,6 +111,7 @@ nohup /opt/homebrew/bin/splash serve \
 4. **reasoning 截断**：`--max-output-tokens 10000` 下 thinking 过长会截断答案；冒烟统计截断率，必要时固定 thinking 预算后重跑 baseline。
 5. 权重目录、固定清单、校准曲线均为只读共享资产；历史结果不混写；缺失字段保持 null/-1。
 6. 下载供应链：ModelScope 镜像 sha256 与 HF 一致性本次以 ModelScope API 清单为准（内联固定）；如需与 HF 逐文件核对，另做只读抽查。
+7. **gpu 档口径差异（2026-12-30 核实）**：提交 `2166ebe`（2026-12-24）把 `--gpu-mode` 默认值由 mixed 改为 **compute（纯算力 FFN）**；本轮 gpu 档日志实测 `mode=compute`，而旧轮文本模型（如 Qwen3.8-Flash-Next 12-05/12-09）均为 `mode=mixed`（访存 matmul(2048) + 算力并发）。**本轮 gpu 档与旧轮 gpu 档不可跨轮对比**；本轮「bandwidth 影响 > gpu」的排序部分归因于此（旧轮 mixed 内核同时抢带宽），叠加 MoE 3B 激活算力需求小。bandwidth 档口径未变，跨轮仍可比。**待办：用户决定后续补跑 gpu 20/40/60/80 mixed 档**（显式 `--gpu-mode mixed`，产物另存新目录不混写）。AGENTS.md §2「gpu=带宽+算力混合内核」描述已过时，以代码默认为准。
 
 ## 7. 执行进展（2026-12-28）
 
@@ -142,3 +143,4 @@ nohup /opt/homebrew/bin/splash serve \
   - **bandwidth 档最敏感**：bandwidth 80 decode -60.7%（100 tok/s），e2e +151.6%，TTFT 0.074→0.149s；
   - baseline：TTFT 0.074s / prefill 2647 tok/s / decode 255 tok/s / e2e 均值 3.01s。
   - 与 MoE 小激活 + 大权重驻留的带宽瓶颈预期一致；准确率对三类竞争均不敏感（温度 0 同题配对）。
+  - ⚠️ 本轮 gpu 档为**纯算力口径**（12-24 起默认，见 §6.7），与旧轮 mixed 口径不可跨轮对比；「bandwidth > gpu」排序含口径因素，mixed 补跑后再下跨轮结论。

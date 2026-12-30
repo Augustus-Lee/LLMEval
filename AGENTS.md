@@ -21,7 +21,7 @@
 - 当前主口径：**13 档固定 15 题同题配对 sweep**。
   - `baseline 0`：无 stressor 对照；
   - `cpu 20/40/60/80`：整机 CPU used% 闭环；
-  - `gpu 20/40/60/80`：GPU duty%（带宽+算力混合内核）；
+  - `gpu 20/40/60/80`：GPU duty%。**2026-12-24（`2166ebe`）起默认纯算力内核（compute，MLP FFN）**；此前旧轮为 mixed（访存+算力）。两种口径数据不可跨轮混比，跨轮对比须显式 `--gpu-mode mixed` 补跑；
   - `bandwidth 20/40/60/80`：理论 307 GB/s（M5 Pro）百分比；M4 Pro 为 273 GB/s。
 - 核心脚本：
   - `tools/resource_stressor.py`
